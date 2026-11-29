@@ -24,3 +24,7 @@ _Along with many other fixes, optimizations, and subsystem updates backported fr
 - **Root (`-KSU` builds)** — [SukiSU Nova](https://github.com/SukiSU-Nova/SukiSU-Nova), [SUSFS](https://gitlab.com/simonpunk/susfs4ksu) (full feature support), and [KernelPatch (KPM)](https://github.com/bmax121/KernelPatch)
 - **Compiler Tuning** — Built with `-march=armv8.2-a -mtune=cortex-a55`
 - **Flashing & Companion App** — Universal dual-installer zip and Vector Link companion app
+
+
+
+.
