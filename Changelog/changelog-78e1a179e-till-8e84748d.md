@@ -26,6 +26,7 @@
 - Enable `-march=armv8.2-a` and `-mtune=cortex-a55` compiler tuning in `arm64/Makefile` (`94f9deff`)
 - Enable Speculative Page Faults (`CONFIG_SPECULATIVE_PAGE_FAULT`) and Lazy RCU (`CONFIG_RCU_LAZY`) (`d584d49a`, `065aaf97`)
 - Enable ZRAM multi-compression (`CONFIG_ZRAM_MULTI_COMP`) with ZSTD `v1.5.7` (`ecf3d0f7`, `8a13ba88`)
+- Locked Silver cores frequency at Highest frequency minimum flat voltage 
 
 ## Config/Defconfig
 - Enable `CONFIG_NOMOUNT=y` (`248b2914`)
