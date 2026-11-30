@@ -604,7 +604,10 @@ int batt_get_iio_channel(struct batt_chg *chg,
 	int rc;
 	static bool firstflg = true;
 
-	if(firstflg){
+	if (!chg || READ_ONCE(chg->shutdown_flag))
+		return -ENODEV;
+
+	if (firstflg && chg->cp_ext_iio_chans) {
 		if(is_cp_chan_valid(chg, 0)) {
 			chg->isln8000flg = false;
 			firstflg = false;
@@ -616,11 +619,10 @@ int batt_get_iio_channel(struct batt_chg *chg,
 		}
 	}
 
-	if(chg->shutdown_flag)
-		return -ENODEV;
-
 	switch (type) {
 	case CP_MASTER:
+		if (!chg->cp_ext_iio_chans)
+			return -ENODEV;
 		if (!chg->isln8000flg) {
 			if (!is_cp_chan_valid(chg, channel))
 				return -ENODEV;
@@ -632,6 +634,8 @@ int batt_get_iio_channel(struct batt_chg *chg,
 		}
 		break;
 	case CP_SLAVE:
+		if (!chg->cp_psy_ext_iio_chans)
+			return -ENODEV;
 		if (!chg->isln8000flg) {
 			if (!is_cp_psy_chan_valid(chg, channel))
 				return -ENODEV;
@@ -643,11 +647,15 @@ int batt_get_iio_channel(struct batt_chg *chg,
 		}
 		break;
 	case BMS:
+		if (!chg->gq_ext_iio_chans)
+			return -ENODEV;
 		if (!is_bms_chan_valid(chg, channel))
 			return -ENODEV;
 		iio_chan_list = chg->gq_ext_iio_chans[channel];
 		break;
 	case MAIN:
+		if (!chg->main_chg_ext_iio_chans)
+			return -ENODEV;
 		if (!is_main_chg_chan_valid(chg, channel))
 			return -ENODEV;
 		iio_chan_list = chg->main_chg_ext_iio_chans[channel];
@@ -668,11 +676,13 @@ int batt_set_iio_channel(struct batt_chg *chg,
 	struct iio_channel *iio_chan_list;
 	int rc;
 
-	if(chg->shutdown_flag)
+	if (!chg || READ_ONCE(chg->shutdown_flag))
 		return -ENODEV;
 
 	switch (type) {
 	case CP_MASTER:
+		if (!chg->cp_ext_iio_chans)
+			return -ENODEV;
 		if (!chg->isln8000flg) {
 			if (!is_cp_chan_valid(chg, channel))
 				return -ENODEV;
@@ -684,6 +694,8 @@ int batt_set_iio_channel(struct batt_chg *chg,
 		}
 		break;
 	case CP_SLAVE:
+		if (!chg->cp_psy_ext_iio_chans)
+			return -ENODEV;
 		if (!chg->isln8000flg) {
 			if (!is_cp_psy_chan_valid(chg, channel))
 				return -ENODEV;
@@ -695,11 +707,15 @@ int batt_set_iio_channel(struct batt_chg *chg,
 		}
 		break;
 	case BMS:
+		if (!chg->gq_ext_iio_chans)
+			return -ENODEV;
 		if (!is_bms_chan_valid(chg, channel))
 			return -ENODEV;
 		iio_chan_list = chg->gq_ext_iio_chans[channel];
 		break;
 	case MAIN:
+		if (!chg->main_chg_ext_iio_chans)
+			return -ENODEV;
 		if (!is_main_chg_chan_valid(chg, channel))
 			return -ENODEV;
 		iio_chan_list = chg->main_chg_ext_iio_chans[channel];
@@ -5457,12 +5473,14 @@ static int batt_chg_probe(struct platform_device *pdev)
 	INIT_DEFERRABLE_WORK(&batt_chg->xm_prop_change_work, generate_xm_charge_uvent);
 	INIT_DEFERRABLE_WORK(&batt_chg->charger_debug_info_print_work, xm_charger_debug_info_print_work);
 	g_batt_chg = batt_chg;
-
 	INIT_DELAYED_WORK(&thermal_override_poll_work, thermal_override_poll_work_fn);
 	INIT_WORK(&thermal_override_reapply_work, thermal_override_reapply_work_fn);
-	smp_store_release(&thermal_override_initialized, true);
-	if (thermal_override_poll_needed())
-		schedule_delayed_work(&thermal_override_poll_work, 0);
+
+	rc = batt_init_config(batt_chg);
+	if (rc < 0) {
+		pr_err("Couldn't init config rc=%d\n", rc);
+		goto cleanup;
+	}
 
 	rc = batt_init_iio_psy(batt_chg);
 	if (rc < 0) {
@@ -5471,7 +5489,7 @@ static int batt_chg_probe(struct platform_device *pdev)
 
 	rc = batt_ext_init_iio_psy(batt_chg);
 	if (rc < 0) {
-		pr_err("Failed to initialize QG IIO PSY, rc=%d\n", rc);
+		pr_err("Failed to initialize ext IIO PSY, rc=%d\n", rc);
 	}
 
 	rc = batt_parse_dt(batt_chg);
@@ -5480,12 +5498,6 @@ static int batt_chg_probe(struct platform_device *pdev)
 #ifdef CONFIG_WT_QGKI
 		goto cleanup;
 #endif
-	}
-
-	rc = batt_init_config(batt_chg);
-	if (rc < 0) {
-		pr_err("Couldn't parse device tree rc=%d\n", rc);
-		goto cleanup;
 	}
 
 	rc = batt_node_map(batt_chg);
@@ -5524,6 +5536,10 @@ static int batt_chg_probe(struct platform_device *pdev)
 	schedule_delayed_work(&batt_chg->charger_debug_info_print_work, 30 * HZ);
 	schedule_delayed_work(&batt_chg->xm_prop_change_work, msecs_to_jiffies(30000));
 	schedule_delayed_work(&batt_chg->usb_therm_work, msecs_to_jiffies(10000));
+
+	smp_store_release(&thermal_override_initialized, true);
+	if (thermal_override_poll_needed())
+		schedule_delayed_work(&thermal_override_poll_work, 0);
 
 	pr_err("batt_chg probe success\n");
 	return 0;
