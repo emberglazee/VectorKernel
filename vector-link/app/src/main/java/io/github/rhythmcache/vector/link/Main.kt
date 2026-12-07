@@ -206,16 +206,18 @@ object VectorRepo {
         var zramBoot = false
         for (line in out) {
             val eq = line.indexOf('=')
-            if (eq < 2) continue
-            val key = line.substring(2, eq)
+            val colon = line.indexOf(':')
+            if (colon <= 0 || eq <= colon + 1) continue
+            val prefix = line.substring(0, colon)
+            val key = line.substring(colon + 1, eq)
             val value = line.substring(eq + 1).trim()
-            when {
+            when (prefix) {
                 // take the first token in case a node ever prints "80 75"
-                line.startsWith("n:") ->
+                "n" ->
                     value.split(" ").firstOrNull()?.toIntOrNull()?.let { nodes[key] = it }
-                line.startsWith("b:") -> batt[key] = value
-                line.startsWith("boot:") -> bootInstalled = (value == "1")
-                line.startsWith("zram:") -> when (key) {
+                "b" -> batt[key] = value
+                "boot" -> bootInstalled = (value == "1")
+                "zram" -> when (key) {
                     "supported" -> zramSupported = (value == "1")
                     "recomp" -> zramActive = value.contains("zstd")
                     "boot" -> zramBoot = (value == "1")
