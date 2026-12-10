@@ -22,5 +22,11 @@ int anon_inode_getfd_secure(const char *name,
 			    void *priv, int flags,
 			    const struct inode *context_inode);
 
+#define HAS_ANON_INODE_GETFILE_SECURE 1
+struct file *anon_inode_getfile_secure(const char *name,
+				       const struct file_operations *fops,
+				       void *priv, int flags,
+				       const struct inode *context_inode);
+
 #endif /* _LINUX_ANON_INODES_H */
 
