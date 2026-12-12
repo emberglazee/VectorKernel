@@ -330,7 +330,6 @@ dsp_msg_failed:
 /*****************mtk dsp communication function end**********************/
 #else
 /*****************qcom dsp communication function start**********************/
-#if 0
 static int aw_afe_get_topology(uint32_t param_id)
 {
 	if (param_id == AW_MSG_ID_TX_SET_ENABLE)
@@ -359,50 +358,33 @@ static int aw_check_dsp_ready(uint32_t param_id)
 			return true;
 	}
 }
-#endif
 
 static int aw_qcom_write_data_to_dsp(uint32_t param_id, void *data, int size)
 {
 	int ret;
-	//int try = 0;
 
 	mutex_lock(&g_aw_dsp_lock);
-	//while (try < AW_DSP_TRY_TIME) {
-		//if (aw_check_dsp_ready(param_id)) {
+	if (!aw_check_dsp_ready(param_id)) {
+		mutex_unlock(&g_aw_dsp_lock);
+		return 0;
+	}
 	ret = aw_send_afe_cal_apr(param_id, data, size, true);
 	mutex_unlock(&g_aw_dsp_lock);
 	return ret;
-		/*} else {
-			try++;
-			usleep_range(AW_10000_US, AW_10000_US + 10);
-			aw_pr_info("afe topo not ready try again");
-		}
-	}
-	mutex_unlock(&g_aw_dsp_lock);
-
-	return -EINVAL;*/
 }
 
 static int aw_qcom_read_data_from_dsp(uint32_t param_id, void *data, int size)
 {
 	int ret;
-	//int try = 0;
 
 	mutex_lock(&g_aw_dsp_lock);
-	//while (try < AW_DSP_TRY_TIME) {
-		//if (aw_check_dsp_ready(param_id)) {
+	if (!aw_check_dsp_ready(param_id)) {
+		mutex_unlock(&g_aw_dsp_lock);
+		return -ENODEV;
+	}
 	ret = aw_send_afe_cal_apr(param_id, data, size, false);
 	mutex_unlock(&g_aw_dsp_lock);
 	return ret;
-		/*} else {
-			try++;
-			usleep_range(AW_10000_US, AW_10000_US + 10);
-			aw_pr_info("afe topo not ready try again");
-		}
-	}
-	mutex_unlock(&g_aw_dsp_lock);
-
-	return -EINVAL;*/
 }
 
 static int aw_qcom_write_msg_to_dsp(int msg_num, uint32_t msg_id, char *data_ptr, unsigned int size)
