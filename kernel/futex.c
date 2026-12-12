@@ -4179,6 +4179,13 @@ static int unqueue_multiple(struct futex_vector *v, int count)
 	return ret;
 }
 
+/* Drop the key refs taken by get_futex_key() for futexes that were never queued */
+static void put_futex_keys(struct futex_vector *v, int from, int to)
+{
+	for (; from < to; from++)
+		put_futex_key(&v[from].q.key);
+}
+
 /**
  * futex_wait_multiple_setup - Prepare to wait and enqueue multiple futexes
  * @vs:		The futex list to wait on
@@ -4225,8 +4232,10 @@ retry:
 				    !(vs[i].w.flags & FUTEX_PRIVATE_FLAG),
 				    &vs[i].q.key, FUTEX_READ);
 
-		if (unlikely(ret))
+		if (unlikely(ret)) {
+			put_futex_keys(vs, 0, i);
 			return ret;
+		}
 	}
 
 	set_current_state(TASK_INTERRUPTIBLE);
@@ -4258,6 +4267,7 @@ retry:
 		 * userspace
 		 */
 		*woken = unqueue_multiple(vs, i);
+		put_futex_keys(vs, i, count);
 		if (*woken >= 0)
 			return 1;
 
@@ -4415,19 +4425,22 @@ SYSCALL_DEFINE5(futex_waitv, struct futex_waitv __user *, waiters,
 	}
 
 	futexv = kcalloc(nr_futexes, sizeof(*futexv), GFP_KERNEL);
-	if (!futexv)
-		return -ENOMEM;
+	if (!futexv) {
+		ret = -ENOMEM;
+		goto destroy_timer;
+	}
 
 	ret = futex_parse_waitv(futexv, waiters, nr_futexes);
 	if (!ret)
 		ret = futex_wait_multiple(futexv, nr_futexes, timeout ? &to : NULL);
 
+	kfree(futexv);
+
+destroy_timer:
 	if (timeout) {
 		hrtimer_cancel(&to.timer);
 		destroy_hrtimer_on_stack(&to.timer);
 	}
-
-	kfree(futexv);
 	return ret;
 }
 
