@@ -601,7 +601,6 @@ static void gsi_process_evt_re(struct gsi_evt_ctx *ctx,
 		struct gsi_chan_xfer_notify *notify, bool callback)
 {
 	struct gsi_xfer_compl_evt *evt;
-	struct gsi_chan_ctx *ch_ctx;
 
 	/* RMB before reading event ring shared b/w IPA h/w & driver
 	 * ordering between IPA h/w store and CPU load
@@ -614,8 +613,8 @@ static void gsi_process_evt_re(struct gsi_evt_ctx *ctx,
 	 * Increment RP local only in polling context to avoid
 	 * sys len mismatch.
 	 */
-	ch_ctx = &gsi_ctx->chan[evt->chid];
-	if (callback && ch_ctx->props.dir == GSI_CHAN_DIR_FROM_GSI)
+	if (callback && evt->chid < gsi_ctx->max_ch &&
+	    gsi_ctx->chan[evt->chid].props.dir == GSI_CHAN_DIR_FROM_GSI)
 		return;
 	gsi_incr_ring_rp(&ctx->ring);
 	/* recycle this element */
