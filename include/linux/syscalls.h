@@ -1437,4 +1437,5 @@ long compat_ksys_semtimedop(int semid, struct sembuf __user *tsems,
 			    unsigned int nsops,
 			    const struct old_timespec32 __user *timeout);
 
+asmlinkage long sys_process_mrelease(int pidfd, unsigned int flags);
 #endif
