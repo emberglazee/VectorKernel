@@ -63,6 +63,13 @@ unsigned int sysctl_sched_min_granularity			= 3000000ULL;
 static unsigned int normalized_sysctl_sched_min_granularity	= 3000000ULL;
 
 /*
+ * Minimal preemption granularity for CPU-bound tasks:
+ *
+ * (default: 3 msec * (1 + ilog(ncpus)), units: nanoseconds)
+ */
+unsigned int sysctl_sched_base_slice			= 3000000ULL;
+
+/*
  * This value is kept at sysctl_sched_latency/sysctl_sched_min_granularity
  */
 static unsigned int sched_nr_latency = 4;
