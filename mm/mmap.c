@@ -3203,10 +3203,12 @@ void exit_mmap(struct mm_struct *mm)
 		vma = remove_vma(vma);
 		cond_resched();
 	}
+	mm->mmap = NULL;
 
 destroy:
 	trace_exit_mmap(mm);
 	__mt_destroy(&mm->mm_mt);
+	set_bit(MMF_OOM_SKIP, &mm->flags);
 	up_write(&mm->mmap_sem);
 	vm_unacct_memory(nr_accounted);
 }
