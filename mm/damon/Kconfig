@@ -20,4 +20,15 @@ config DAMON_PADDR
 	  This builds the default data access monitoring primitives for DAMON
 	  that works for the physical address space.
 
+config DAMON_RECLAIM
+	bool "Build DAMON-based reclaim (DAMON_RECLAIM)"
+	depends on DAMON_PADDR
+	help
+	  This builds the DAMON-based proactive memory reclamation feature.  It
+	  tries to proactively reclaim cold pages under light memory pressure,
+	  without blocking applications, using DAMON.
+
+	  See https://damonitor.github.io/doc/html/latest-damon/admin-guide/reclaim.html
+	  for more information.
+
 endmenu
