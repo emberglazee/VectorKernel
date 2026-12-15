@@ -1024,6 +1024,7 @@ void page_move_anon_rmap(struct page *page, struct vm_area_struct *vma)
 	page = compound_head(page);
 
 	VM_BUG_ON_PAGE(!PageLocked(page), page);
+	VM_BUG_ON_PAGE(!PageAnon(page) || PageKsm(page), page);
 	VM_BUG_ON_VMA(!anon_vma, vma);
 
 	anon_vma = (void *) anon_vma + PAGE_MAPPING_ANON;
@@ -1049,8 +1050,12 @@ static void __page_set_anon_rmap(struct page *page,
 
 	BUG_ON(!anon_vma);
 
-	if (PageAnon(page))
+	if (PageAnon(page)) {
+		VM_BUG_ON_PAGE(exclusive && PageKsm(page), page);
+		if (exclusive)
+			SetPageAnonExclusive(page);
 		return;
+	}
 
 	/*
 	 * If the page isn't exclusively mapped into this vma,
@@ -1063,6 +1068,10 @@ static void __page_set_anon_rmap(struct page *page,
 	anon_vma = (void *) anon_vma + PAGE_MAPPING_ANON;
 	page->mapping = (struct address_space *) anon_vma;
 	page->index = linear_page_index(vma, address);
+	if (exclusive) {
+		VM_BUG_ON_PAGE(!PageAnon(page) || PageKsm(page), page);
+		SetPageAnonExclusive(page);
+	}
 }
 
 /**
@@ -1343,6 +1352,9 @@ void page_remove_rmap(struct page *page, bool compound)
 	if (PageTransCompound(page))
 		deferred_split_huge_page(compound_head(page));
 
+	if (!PageSwapCache(page))
+		ClearPageAnonExclusive(page);
+
 	/*
 	 * It would be tidy to reset the PageAnon mapping here,
 	 * but that might overwrite a racing page_add_anon_rmap
@@ -1357,6 +1369,37 @@ void page_remove_rmap(struct page *page, bool compound)
 /*
  * @arg: enum ttu_flags will be passed to this argument
  */
+/**
+ * page_try_share_anon_rmap - try to share an exclusive anonymous page
+ * @page:	the anonymous page to share
+ *
+ * Returns 0 if the page is now shareable (or was already shared), or -EBUSY
+ * if the page has elevated references (e.g. GUP pin) and must not be shared.
+ */
+int page_try_share_anon_rmap(struct page *page)
+{
+	page = compound_head(page);
+
+	VM_BUG_ON_PAGE(!PageAnon(page), page);
+
+	if (!PageAnonExclusive(page))
+		return 0;
+
+	/*
+	 * Without FOLL_PIN in 5.4, any GUP pin elevates page_count() above
+	 * total_mapcount() plus swapcache references. Order against concurrent
+	 * fast-GUP before checking refcount.
+	 */
+	smp_mb();
+	if (unlikely(page_count(page) >
+		     total_mapcount(page) +
+		     (PageSwapCache(page) ? compound_nr(page) : 0)))
+		return -EBUSY;
+
+	ClearPageAnonExclusive(page);
+	return 0;
+}
+
 static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 		     unsigned long address, void *arg)
 {
@@ -1501,6 +1544,8 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			swp_pte = swp_entry_to_pte(entry);
 			if (pte_soft_dirty(pteval))
 				swp_pte = pte_swp_mksoft_dirty(swp_pte);
+			if (PageAnon(page) && PageAnonExclusive(page))
+				swp_pte = pte_swp_mkexclusive(swp_pte);
 			set_pte_at(mm, pvmw.address, pvmw.pte, swp_pte);
 			/*
 			 * No need to invalidate here it will synchronize on
@@ -1600,6 +1645,8 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			swp_pte = swp_entry_to_pte(entry);
 			if (pte_soft_dirty(pteval))
 				swp_pte = pte_swp_mksoft_dirty(swp_pte);
+			if (PageAnon(page) && PageAnonExclusive(subpage))
+				swp_pte = pte_swp_mkexclusive(swp_pte);
 			set_pte_at(mm, address, pvmw.pte, swp_pte);
 			/*
 			 * No need to invalidate here it will synchronize on
@@ -1689,6 +1736,8 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			swp_pte = swp_entry_to_pte(entry);
 			if (pte_soft_dirty(pteval))
 				swp_pte = pte_swp_mksoft_dirty(swp_pte);
+			if (PageAnonExclusive(subpage))
+				swp_pte = pte_swp_mkexclusive(swp_pte);
 			set_pte_at(mm, address, pvmw.pte, swp_pte);
 			/* Invalidate as we cleared the pte */
 			mmu_notifier_invalidate_range(mm, address,
