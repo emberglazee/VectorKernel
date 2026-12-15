@@ -175,6 +175,8 @@ static inline bool gup_must_unshare(struct vm_area_struct *vma,
 {
 	if (likely((flags & (FOLL_GET | FOLL_WRITE)) != FOLL_GET))
 		return false;
+	if (vma && !(vma->vm_flags & VM_WRITE))
+		return false;
 	if (!PageAnon(page))
 		return false;
 	return !PageAnonExclusive(page);
