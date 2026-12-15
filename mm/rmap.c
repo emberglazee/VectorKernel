@@ -1352,7 +1352,7 @@ void page_remove_rmap(struct page *page, bool compound)
 	if (PageTransCompound(page))
 		deferred_split_huge_page(compound_head(page));
 
-	if (!PageSwapCache(page))
+	if (PageAnon(page) && !PageSwapCache(page) && !page_mapped(page))
 		ClearPageAnonExclusive(page);
 
 	/*
