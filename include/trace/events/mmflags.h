@@ -57,8 +57,10 @@
 
 #ifdef CONFIG_MMU
 #define IF_HAVE_PG_MLOCK(flag,string) ,{1UL << flag, string}
+#define IF_HAVE_PG_ANON_EXCLUSIVE(flag,string) ,{1UL << flag, string}
 #else
 #define IF_HAVE_PG_MLOCK(flag,string)
+#define IF_HAVE_PG_ANON_EXCLUSIVE(flag,string)
 #endif
 
 #ifdef CONFIG_ARCH_USES_PG_UNCACHED
@@ -105,7 +107,8 @@ IF_HAVE_PG_MLOCK(PG_mlocked,		"mlocked"	)		\
 IF_HAVE_PG_UNCACHED(PG_uncached,	"uncached"	)		\
 IF_HAVE_PG_HWPOISON(PG_hwpoison,	"hwpoison"	)		\
 IF_HAVE_PG_IDLE(PG_young,		"young"		)		\
-IF_HAVE_PG_IDLE(PG_idle,		"idle"		)
+IF_HAVE_PG_IDLE(PG_idle,		"idle"		)		\
+IF_HAVE_PG_ANON_EXCLUSIVE(PG_anon_exclusive, "anon_exclusive")
 
 #define show_page_flags(flags)						\
 	(flags) ? __print_flags(flags, "|",				\

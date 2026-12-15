@@ -131,6 +131,9 @@ enum pageflags {
 	PG_young,
 	PG_idle,
 #endif
+#ifdef CONFIG_MMU
+	PG_anon_exclusive,	/* Mapped exclusively to a single process */
+#endif
 	__NR_PAGEFLAGS,
 
 	/* Filesystems */
@@ -399,9 +402,11 @@ PAGEFLAG(Unevictable, unevictable, PF_HEAD)
 PAGEFLAG(Mlocked, mlocked, PF_NO_TAIL)
 	__CLEARPAGEFLAG(Mlocked, mlocked, PF_NO_TAIL)
 	TESTSCFLAG(Mlocked, mlocked, PF_NO_TAIL)
+PAGEFLAG(AnonExclusive, anon_exclusive, PF_HEAD)
 #else
 PAGEFLAG_FALSE(Mlocked) __CLEARPAGEFLAG_NOOP(Mlocked)
 	TESTSCFLAG_FALSE(Mlocked)
+PAGEFLAG_FALSE(AnonExclusive)
 #endif
 
 #ifdef CONFIG_ARCH_USES_PG_UNCACHED
