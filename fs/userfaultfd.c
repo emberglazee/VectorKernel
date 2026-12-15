@@ -1934,7 +1934,8 @@ static int userfaultfd_move(struct userfaultfd_ctx *ctx, unsigned long arg)
 	ret = -EINVAL;
 	if (uffdio_move.mode & ~(UFFDIO_MOVE_MODE_ALLOW_SRC_HOLES |
 				 UFFDIO_MOVE_MODE_DONTWAKE |
-				 UFFDIO_MOVE_MODE_CONFIRM_FIXED))
+				 UFFDIO_MOVE_MODE_CONFIRM_FIXED |
+				 (1ULL << 61)))
 		goto out;
 
 	if (mmget_not_zero(ctx->mm)) {
