@@ -2216,7 +2216,9 @@ unsigned long reclaim_pages(struct list_head *page_list)
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
+	unsigned int noreclaim_flag;
 
+	noreclaim_flag = memalloc_noreclaim_save();
 	while (!list_empty(page_list)) {
 		page = lru_to_page(page_list);
 		if (nid == -1) {
@@ -2254,6 +2256,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
 			putback_lru_page(page);
 		}
 	}
+	memalloc_noreclaim_restore(noreclaim_flag);
 
 	return nr_reclaimed;
 }
