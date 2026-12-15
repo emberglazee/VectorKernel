@@ -1265,6 +1265,25 @@ extern struct static_key_false susfs_is_uname_spoof_buffer_set;
 extern void susfs_spoof_uname(struct new_utsname* tmp);
 #endif
 
+static inline bool is_art_process(void)
+{
+	struct file *exe;
+	bool match = false;
+
+	if (!current->mm)
+		return false;
+	rcu_read_lock();
+	exe = rcu_dereference(current->mm->exe_file);
+	if (exe && exe->f_path.dentry) {
+		const char *name = exe->f_path.dentry->d_name.name;
+
+		match = !strncmp(name, "app_process", 11) ||
+			!strncmp(name, "dex2oat", 7);
+	}
+	rcu_read_unlock();
+	return match;
+}
+
 SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 {
 	struct new_utsname tmp;
@@ -1282,10 +1301,8 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 	if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
 		susfs_spoof_uname(&tmp);
 #endif
-	if (!strncmp(current->comm, "zygote", 6) ||
-	    !strncmp(current->comm, "app_process", 11) ||
-	    !strcmp(current->comm, "main")) {
-		strcpy(tmp.release, "6.1.0");
+	if (is_art_process()) {
+		strcpy(tmp.release, "6.8.0");
 		pr_debug("fake uname: %s/%d release=%s\n",
 			 current->comm, current->pid, tmp.release);
 	}
