@@ -170,6 +170,16 @@ static inline bool can_follow_write_pte(pte_t pte, unsigned int flags)
 		((flags & FOLL_FORCE) && (flags & FOLL_COW) && pte_dirty(pte));
 }
 
+static inline bool gup_must_unshare(struct vm_area_struct *vma,
+				    unsigned int flags, struct page *page)
+{
+	if (likely((flags & (FOLL_GET | FOLL_WRITE)) != FOLL_GET))
+		return false;
+	if (!PageAnon(page))
+		return false;
+	return !PageAnonExclusive(page);
+}
+
 static struct page *follow_page_pte(struct vm_area_struct *vma,
 		unsigned long address, pmd_t *pmd, unsigned int flags,
 		struct dev_pagemap **pgmap)
@@ -222,6 +232,10 @@ retry:
 	}
 
 	page = vm_normal_page(vma, address, pte);
+	if (page && gup_must_unshare(vma, flags, page)) {
+		pte_unmap_unlock(ptep, ptl);
+		return ERR_PTR(-EMLINK);
+	}
 	if (!page && pte_devmap(pte) && (flags & FOLL_GET)) {
 		/*
 		 * Only return device mapping pages in the FOLL_GET case since
@@ -872,6 +886,25 @@ retry:
 		page = follow_page_mask(vma, start, foll_flags, &ctx);
 		if (!page) {
 			ret = faultin_page(tsk, vma, start, &foll_flags,
+					   locked);
+			switch (ret) {
+			case 0:
+				goto retry;
+			case -EBUSY:
+				ret = 0;
+				/* FALLTHRU */
+			case -EFAULT:
+			case -ENOMEM:
+			case -EHWPOISON:
+				goto out;
+			case -ENOENT:
+				goto next_page;
+			}
+			BUG();
+		} else if (PTR_ERR(page) == -EMLINK) {
+			unsigned int unshare_flags = foll_flags | FOLL_WRITE;
+
+			ret = faultin_page(tsk, vma, start, &unshare_flags,
 					   locked);
 			switch (ret) {
 			case 0:
@@ -1906,6 +1939,11 @@ static int gup_pte_range(pmd_t pmd, unsigned long addr, unsigned long end,
 			goto pte_unmap;
 
 		if (unlikely(pte_val(pte) != pte_val(*ptep))) {
+			put_page(head);
+			goto pte_unmap;
+		}
+
+		if (gup_must_unshare(NULL, flags, page)) {
 			put_page(head);
 			goto pte_unmap;
 		}

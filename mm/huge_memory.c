@@ -1048,6 +1048,14 @@ int copy_huge_pmd(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 
 	src_page = pmd_page(pmd);
 	VM_BUG_ON_PAGE(!PageHead(src_page), src_page);
+	if (is_cow_mapping(vma->vm_flags) && PageAnon(src_page) &&
+	    page_try_share_anon_rmap(src_page)) {
+		spin_unlock(src_ptl);
+		spin_unlock(dst_ptl);
+		pte_free(dst_mm, pgtable);
+		split_huge_pmd(vma, src_pmd, addr);
+		return -EAGAIN;
+	}
 	get_page(src_page);
 	page_dup_rmap(src_page, true);
 	add_mm_counter(dst_mm, MM_ANONPAGES, HPAGE_PMD_NR);
@@ -1350,7 +1358,8 @@ vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf, pmd_t orig_pmd)
 		}
 		put_page(page);
 	}
-	if (reuse_swap_page(page, NULL)) {
+	if (PageAnon(page) && PageAnonExclusive(page) &&
+	    reuse_swap_page(page, NULL)) {
 		pmd_t entry;
 		entry = pmd_mkyoung(orig_pmd);
 		entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
@@ -2261,6 +2270,8 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 			entry = swp_entry_to_pte(swp_entry);
 			if (soft_dirty)
 				entry = pte_swp_mksoft_dirty(entry);
+			if (PageAnon(page) && PageAnonExclusive(page))
+				entry = pte_swp_mkexclusive(entry);
 		} else {
 			entry = mk_pte(page + i, READ_ONCE(vma->vm_page_prot));
 			entry = maybe_mkwrite(entry, vma);
@@ -2510,6 +2521,7 @@ static void __split_huge_page_tail(struct page *head, int tail,
 			 (1L << PG_locked) |
 			 (1L << PG_unevictable) |
 			 (1L << PG_dirty) |
+			 (1L << PG_anon_exclusive) |
 			 LRU_GEN_MASK | LRU_REFS_MASK));
 
 	/* ->mapping in first tail page is compound_mapcount */
