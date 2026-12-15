@@ -170,20 +170,6 @@ static inline bool can_follow_write_pte(pte_t pte, unsigned int flags)
 		((flags & FOLL_FORCE) && (flags & FOLL_COW) && pte_dirty(pte));
 }
 
-static inline bool gup_must_unshare(struct vm_area_struct *vma,
-				    unsigned int flags, struct page *page)
-{
-	if (likely((flags & (FOLL_GET | FOLL_WRITE)) != FOLL_GET))
-		return false;
-	if (flags & FOLL_DUMP)
-		return false;
-	if (vma && !(vma->vm_flags & VM_WRITE))
-		return false;
-	if (!PageAnon(page))
-		return false;
-	return !PageAnonExclusive(page);
-}
-
 static struct page *follow_page_pte(struct vm_area_struct *vma,
 		unsigned long address, pmd_t *pmd, unsigned int flags,
 		struct dev_pagemap **pgmap)
@@ -2179,6 +2165,13 @@ static int gup_huge_pmd(pmd_t orig, pmd_t *pmdp, unsigned long addr,
 	}
 
 	if (unlikely(pmd_val(orig) != pmd_val(*pmdp))) {
+		*nr -= refs;
+		while (refs--)
+			put_page(head);
+		return 0;
+	}
+
+	if (gup_must_unshare(NULL, flags | FOLL_GET, head)) {
 		*nr -= refs;
 		while (refs--)
 			put_page(head);

@@ -1318,6 +1318,11 @@ static void page_remove_anon_compound_rmap(struct page *page)
 		__mod_node_page_state(page_pgdat(page), NR_ANON_MAPPED, -nr);
 		deferred_split_huge_page(page);
 	}
+
+	if (!PageSwapCache(page) && !page_mapped(page)) {
+		for (i = 0; i < HPAGE_PMD_NR; i++)
+			ClearPageAnonExclusive(page + i);
+	}
 }
 
 /**
