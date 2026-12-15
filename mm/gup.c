@@ -1947,7 +1947,7 @@ static int gup_pte_range(pmd_t pmd, unsigned long addr, unsigned long end,
 			goto pte_unmap;
 		}
 
-		if (gup_must_unshare(NULL, flags, page)) {
+		if (gup_must_unshare(NULL, flags | FOLL_GET, page)) {
 			put_page(head);
 			goto pte_unmap;
 		}
