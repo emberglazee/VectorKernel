@@ -65,6 +65,37 @@ static DEFINE_RWLOCK(cpufreq_driver_lock);
 /* Flag to suspend/resume CPUFreq governors */
 static bool cpufreq_suspended;
 
+/*
+ * Silver cluster (CPUs 0-5) frequency floor.  The 300 MHz, 576 MHz and
+ * 691.2 MHz OPPs all run at the same voltage on this SoC, so keep the
+ * cluster at or above the 691.2 MHz voltage knee while it is active.
+ */
+#define SILVER_CLUSTER_LAST_CPU		5
+#define SILVER_CLUSTER_MIN_FREQ		691200
+
+/*
+ * Allow privileged users to lift the Silver cluster floor.  Off by default;
+ * when enabled, the last value requested through the frequency QoS interface
+ * (scaling_min_freq) is used unchanged.
+ */
+static bool allow_low_silver_min;
+
+static bool cpufreq_is_silver_cpu(unsigned int cpu)
+{
+	return cpu <= SILVER_CLUSTER_LAST_CPU;
+}
+
+static void cpufreq_apply_silver_min_floor(struct cpufreq_policy_data *new_data)
+{
+	if (allow_low_silver_min || !cpufreq_is_silver_cpu(new_data->cpu))
+		return;
+
+	if (new_data->max < SILVER_CLUSTER_MIN_FREQ)
+		new_data->min = new_data->max;
+	else if (new_data->min < SILVER_CLUSTER_MIN_FREQ)
+		new_data->min = SILVER_CLUSTER_MIN_FREQ;
+}
+
 static inline bool has_target(void)
 {
 	return cpufreq_driver->target_index || cpufreq_driver->target;
@@ -1153,6 +1184,44 @@ void refresh_frequency_limits(struct cpufreq_policy *policy)
 }
 EXPORT_SYMBOL(refresh_frequency_limits);
 
+static int cpufreq_allow_low_silver_min_set(const char *val,
+					    const struct kernel_param *kp)
+{
+	unsigned int cpu;
+	int ret;
+
+	ret = kstrtobool(val, &allow_low_silver_min);
+	if (ret)
+		return ret;
+
+	/*
+	 * Re-evaluate the policies immediately.  Taking the policy reference
+	 * this way is safe against concurrent CPU hotplug, and updating only
+	 * the policy leader ensures each policy is refreshed just once.
+	 */
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *policy = cpufreq_cpu_acquire(cpu);
+
+		if (!policy)
+			continue;
+
+		if (policy->cpu == cpu)
+			refresh_frequency_limits(policy);
+
+		cpufreq_cpu_release(policy);
+	}
+
+	return 0;
+}
+
+static const struct kernel_param_ops cpufreq_allow_low_silver_min_ops = {
+	.set = cpufreq_allow_low_silver_min_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(allow_low_silver_min, &cpufreq_allow_low_silver_min_ops,
+		&allow_low_silver_min, 0600);
+
 static void handle_update(struct work_struct *work)
 {
 	struct cpufreq_policy *policy =
@@ -1416,7 +1485,7 @@ static int cpufreq_online(unsigned int cpu)
 
 		ret = freq_qos_add_request(&policy->constraints,
 					   policy->min_freq_req, FREQ_QOS_MIN,
-					   (policy->cpu < 6) ? 691200 : FREQ_QOS_MIN_DEFAULT_VALUE);
+					   FREQ_QOS_MIN_DEFAULT_VALUE);
 		if (ret < 0) {
 			/*
 			 * So we don't call freq_qos_remove_request() for an
@@ -2447,6 +2516,15 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	new_data.min = freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN);
 	new_data.max = freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX);
 
+	/*
+	 * Enforce the Silver cluster floor on the effective minimum here
+	 * instead of rejecting low scaling_min_freq writes.  This keeps
+	 * PowerHAL's requests succeeding while the policy itself stays at or
+	 * above the voltage knee.  A lower max limit (thermal, etc.) still
+	 * wins, and values requested above the floor are left untouched.
+	 */
+	cpufreq_apply_silver_min_floor(&new_data);
+
 	pr_debug("setting new policy for CPU %u: %u - %u kHz\n",
 		 new_data.cpu, new_data.min, new_data.max);
 
@@ -2454,6 +2532,9 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	ret = cpufreq_driver->verify(&new_data);
 	if (ret)
 		return ret;
+
+	/* ->verify() may have adjusted the limits, so check the floor again. */
+	cpufreq_apply_silver_min_floor(&new_data);
 
 	policy->min = new_data.min;
 	policy->max = new_data.max;
