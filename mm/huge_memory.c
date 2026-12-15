@@ -2156,6 +2156,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 	pgtable_t pgtable;
 	pmd_t old_pmd, _pmd;
 	bool young, write, soft_dirty, pmd_migration = false;
+	bool anon_exclusive;
 	unsigned long addr;
 	int i;
 
@@ -2249,6 +2250,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 	}
 	VM_BUG_ON_PAGE(!page_count(page), page);
 	page_ref_add(page, HPAGE_PMD_NR - 1);
+	anon_exclusive = PageAnon(page) && PageAnonExclusive(page);
 
 	/*
 	 * Withdraw the table only after we mark the pmd entry invalid.
@@ -2270,7 +2272,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 			entry = swp_entry_to_pte(swp_entry);
 			if (soft_dirty)
 				entry = pte_swp_mksoft_dirty(entry);
-			if (PageAnon(page) && PageAnonExclusive(page))
+			if (anon_exclusive)
 				entry = pte_swp_mkexclusive(entry);
 		} else {
 			entry = mk_pte(page + i, READ_ONCE(vma->vm_page_prot));
@@ -2281,6 +2283,8 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 				entry = pte_mkold(entry);
 			if (soft_dirty)
 				entry = pte_mksoft_dirty(entry);
+			if (anon_exclusive)
+				SetPageAnonExclusive(page + i);
 		}
 		pte = pte_offset_map(&_pmd, addr);
 		BUG_ON(!pte_none(*pte));
@@ -2500,6 +2504,7 @@ static void __split_huge_page_tail(struct page *head, int tail,
 		struct lruvec *lruvec, struct list_head *list)
 {
 	struct page *page_tail = head + tail;
+	bool anon_exclusive = PageAnonExclusive(page_tail);
 
 	VM_BUG_ON_PAGE(atomic_read(&page_tail->_mapcount) != -1, page_tail);
 
@@ -2521,8 +2526,9 @@ static void __split_huge_page_tail(struct page *head, int tail,
 			 (1L << PG_locked) |
 			 (1L << PG_unevictable) |
 			 (1L << PG_dirty) |
-			 (1L << PG_anon_exclusive) |
 			 LRU_GEN_MASK | LRU_REFS_MASK));
+	if (anon_exclusive)
+		SetPageAnonExclusive(page_tail);
 
 	/* ->mapping in first tail page is compound_mapcount */
 	VM_BUG_ON_PAGE(tail > 2 && page_tail->mapping != TAIL_MAPPING,

@@ -1377,9 +1377,9 @@ void page_remove_rmap(struct page *page, bool compound)
  */
 int page_try_share_anon_rmap(struct page *page)
 {
-	page = compound_head(page);
+	struct page *head = compound_head(page);
 
-	VM_BUG_ON_PAGE(!PageAnon(page), page);
+	VM_BUG_ON_PAGE(!PageAnon(head), head);
 
 	if (!PageAnonExclusive(page))
 		return 0;
@@ -1390,9 +1390,9 @@ int page_try_share_anon_rmap(struct page *page)
 	 * fast-GUP before checking refcount.
 	 */
 	smp_mb();
-	if (unlikely(page_count(page) >
-		     total_mapcount(page) +
-		     (PageSwapCache(page) ? compound_nr(page) : 0)))
+	if (unlikely(page_count(head) >
+		     total_mapcount(head) +
+		     (PageSwapCache(head) ? compound_nr(head) : 0)))
 		return -EBUSY;
 
 	ClearPageAnonExclusive(page);
