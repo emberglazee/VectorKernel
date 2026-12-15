@@ -834,4 +834,6 @@ config SPECULATIVE_PAGE_FAULT
 	  detected or because underlying PMD or PTE tables are not yet
 	  allocating, it is failing its processing and a classic page fault
 	  is then tried.
+
+source "mm/damon/Kconfig"
 endmenu
