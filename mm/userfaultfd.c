@@ -910,7 +910,8 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 		}
 
 		page = vm_normal_page(src_vma, src_addr, orig_src_pte);
-		if (!page || !PageAnon(page) || page_mapcount(page) != 1) {
+		if (!page || !PageAnon(page) || PageKsm(page) ||
+		    !PageAnonExclusive(page) || page_mapcount(page) != 1) {
 			err = -EBUSY;
 			goto out_unlock_pt;
 		}
