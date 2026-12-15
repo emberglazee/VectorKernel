@@ -712,7 +712,8 @@ out:
 static inline unsigned long
 copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		pte_t *dst_pte, pte_t *src_pte, struct vm_area_struct *vma,
-		unsigned long addr, int *rss)
+		unsigned long addr, int *rss, struct page **prealloc,
+		struct mem_cgroup **memcg, int *need_prealloc)
 {
 	unsigned long vm_flags = vma->vm_flags;
 	pte_t pte = *src_pte;
@@ -725,6 +726,11 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		if (likely(!non_swap_entry(entry))) {
 			if (swap_duplicate(entry) < 0)
 				return entry.val;
+
+			if (pte_swp_exclusive(pte)) {
+				pte = pte_swp_clear_exclusive(pte);
+				set_pte_at(src_mm, addr, src_pte, pte);
+			}
 
 			/* make sure dst_mm is on swapoff's mmlist. */
 			if (unlikely(list_empty(&dst_mm->mmlist))) {
@@ -750,6 +756,10 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 				pte = swp_entry_to_pte(entry);
 				if (pte_swp_soft_dirty(*src_pte))
 					pte = pte_swp_mksoft_dirty(pte);
+				set_pte_at(src_mm, addr, src_pte, pte);
+			} else if (pte_swp_exclusive(pte) &&
+				   is_cow_mapping(vm_flags)) {
+				pte = pte_swp_clear_exclusive(pte);
 				set_pte_at(src_mm, addr, src_pte, pte);
 			}
 		} else if (is_device_private_entry(entry)) {
@@ -804,6 +814,28 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 
 	page = vm_normal_page(vma, addr, pte);
 	if (page) {
+		if (is_cow_mapping(vm_flags) && PageAnon(page) &&
+		    page_try_share_anon_rmap(page)) {
+			struct page *new_page = *prealloc;
+
+			if (!new_page) {
+				*need_prealloc = 1;
+				return 0;
+			}
+			*prealloc = NULL;
+			copy_user_highpage(new_page, page, addr, vma);
+			__SetPageUptodate(new_page);
+			pte = mk_pte(new_page, vma->vm_page_prot);
+			pte = pte_sw_mkyoung(pte);
+			if (vm_flags & VM_WRITE)
+				pte = pte_mkwrite(pte_mkdirty(pte));
+			page_add_new_anon_rmap(new_page, vma, addr, false);
+			mem_cgroup_commit_charge(new_page, *memcg, false, false);
+			*memcg = NULL;
+			lru_cache_add_active_or_unevictable(new_page, vma);
+			rss[MM_ANONPAGES]++;
+			goto out_set_pte;
+		}
 		get_page(page);
 		page_dup_rmap(page, false);
 		rss[mm_counter(page)]++;
@@ -826,13 +858,22 @@ static int copy_pte_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 	int progress = 0;
 	int rss[NR_MM_COUNTERS];
 	swp_entry_t entry = (swp_entry_t){0};
+	struct page *prealloc = NULL;
+	struct mem_cgroup *memcg = NULL;
+	int need_prealloc;
 
 again:
+	need_prealloc = 0;
 	init_rss_vec(rss);
 
 	dst_pte = pte_alloc_map_lock(dst_mm, dst_pmd, addr, &dst_ptl);
-	if (!dst_pte)
+	if (!dst_pte) {
+		if (prealloc) {
+			mem_cgroup_cancel_charge(prealloc, memcg, false);
+			put_page(prealloc);
+		}
 		return -ENOMEM;
+	}
 	src_pte = pte_offset_map(src_pmd, addr);
 	src_ptl = pte_lockptr(src_mm, src_pmd);
 	spin_lock_nested(src_ptl, SINGLE_DEPTH_NESTING);
@@ -856,8 +897,9 @@ again:
 			continue;
 		}
 		entry.val = copy_one_pte(dst_mm, src_mm, dst_pte, src_pte,
-							vma, addr, rss);
-		if (entry.val)
+					 vma, addr, rss, &prealloc, &memcg,
+					 &need_prealloc);
+		if (entry.val || need_prealloc)
 			break;
 		progress += 8;
 	} while (dst_pte++, src_pte++, addr += PAGE_SIZE, addr != end);
@@ -870,12 +912,32 @@ again:
 	cond_resched();
 
 	if (entry.val) {
-		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0)
+		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0) {
+			if (prealloc) {
+				mem_cgroup_cancel_charge(prealloc, memcg, false);
+				put_page(prealloc);
+			}
 			return -ENOMEM;
+		}
+		progress = 0;
+	}
+	if (need_prealloc && !prealloc) {
+		prealloc = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma, addr);
+		if (!prealloc)
+			return -ENOMEM;
+		if (mem_cgroup_try_charge_delay(prealloc, dst_mm, GFP_KERNEL,
+						&memcg, false)) {
+			put_page(prealloc);
+			return -ENOMEM;
+		}
 		progress = 0;
 	}
 	if (addr != end)
 		goto again;
+	if (prealloc) {
+		mem_cgroup_cancel_charge(prealloc, memcg, false);
+		put_page(prealloc);
+	}
 	return 0;
 }
 
@@ -2908,19 +2970,21 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
 	if (PageAnon(vmf->page)) {
 		struct page *page = vmf->page;
 
-		/* PageKsm() doesn't necessarily raise the page refcount */
-		if (PageKsm(page) || page_count(page) != 1)
+		if (PageKsm(page) || !PageAnonExclusive(page))
 			goto copy;
 		if (!trylock_page(page))
 			goto copy;
-		if (PageKsm(page) || page_mapcount(page) != 1 || page_count(page) != 1) {
+		if (PageKsm(page) || !PageAnonExclusive(page)) {
+			unlock_page(page);
+			goto copy;
+		}
+		if (PageSwapCache(page) && !reuse_swap_page(page, NULL)) {
 			unlock_page(page);
 			goto copy;
 		}
 		/*
-		 * Ok, we've got the only map reference, and the only
-		 * page count reference, and the page is locked,
-		 * it's dark out, and we're wearing sunglasses. Hit it.
+		 * Ok, we've got an exclusive anonymous page, and it is
+		 * locked. Reuse it without unnecessary CoW copy.
 		 */
 		unlock_page(page);
 		wp_page_reuse(vmf);
@@ -3082,6 +3146,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	pte_t pte;
 	int locked;
 	int exclusive = 0;
+	bool exclusive_pte;
 	vm_fault_t ret;
 
 	if (vmf->flags & FAULT_FLAG_SPECULATIVE) {
@@ -3101,6 +3166,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		goto out;
 	}
 
+	exclusive_pte = pte_swp_exclusive(vmf->orig_pte);
 	entry = pte_to_swp_entry(vmf->orig_pte);
 	if (unlikely(non_swap_entry(entry))) {
 		if (is_migration_entry(entry)) {
@@ -3236,11 +3302,15 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	inc_mm_counter_fast(vma->vm_mm, MM_ANONPAGES);
 	dec_mm_counter_fast(vma->vm_mm, MM_SWAPENTS);
 	pte = mk_pte(page, vmf->vma_page_prot);
-	if ((vmf->flags & FAULT_FLAG_WRITE) && reuse_swap_page(page, NULL)) {
-		pte = maybe_mkwrite(pte_mkdirty(pte), vmf->vma_flags);
-		vmf->flags &= ~FAULT_FLAG_WRITE;
-		ret |= VM_FAULT_WRITE;
+	if (!PageKsm(page) &&
+	    ((vmf->flags & FAULT_FLAG_WRITE) ?
+	     reuse_swap_page(page, NULL) : exclusive_pte)) {
 		exclusive = RMAP_EXCLUSIVE;
+		if (vmf->flags & FAULT_FLAG_WRITE) {
+			pte = maybe_mkwrite(pte_mkdirty(pte), vmf->vma_flags);
+			vmf->flags &= ~FAULT_FLAG_WRITE;
+			ret |= VM_FAULT_WRITE;
+		}
 	}
 	flush_icache_page(vma, page);
 	if (pte_swp_soft_dirty(vmf->orig_pte))
