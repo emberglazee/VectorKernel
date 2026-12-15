@@ -158,7 +158,7 @@ static bool damon_pa_young(unsigned long paddr, unsigned long *page_sz)
 	need_lock = !PageAnon(page) || PageKsm(page);
 	if (need_lock && !trylock_page(page)) {
 		put_page(page);
-		return NULL;
+		return false;
 	}
 
 	rmap_walk(page, &rwc);
@@ -240,8 +240,8 @@ int damon_pa_apply_scheme(struct damon_ctx *ctx, struct damon_target *t,
 			putback_lru_page(page);
 		} else {
 			list_add(&page->lru, &page_list);
-			put_page(page);
 		}
+		put_page(page);
 	}
 	reclaim_pages(&page_list);
 	cond_resched();
