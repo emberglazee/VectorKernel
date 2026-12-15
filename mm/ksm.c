@@ -1090,6 +1090,8 @@ static int write_protect_page(struct vm_area_struct *vma, struct page *page,
 			set_pte_at(mm, pvmw.address, pvmw.pte, entry);
 			goto out_unlock;
 		}
+		if (PageAnon(page))
+			ClearPageAnonExclusive(page);
 		if (pte_dirty(entry))
 			set_page_dirty(page);
 
