@@ -620,4 +620,18 @@ static inline bool is_migrate_highatomic_page(struct page *page)
 
 void setup_zone_pageset(struct zone *zone);
 extern struct page *alloc_new_node_page(struct page *page, unsigned long node);
+
+static inline bool gup_must_unshare(struct vm_area_struct *vma,
+				    unsigned int flags, struct page *page)
+{
+	if (likely((flags & (FOLL_GET | FOLL_WRITE)) != FOLL_GET))
+		return false;
+	if (flags & FOLL_DUMP)
+		return false;
+	if (vma && !(vma->vm_flags & VM_WRITE))
+		return false;
+	if (!PageAnon(page))
+		return false;
+	return !PageAnonExclusive(page);
+}
 #endif	/* __MM_INTERNAL_H */

@@ -222,6 +222,10 @@ retry:
 	}
 
 	page = vm_normal_page(vma, address, pte);
+	if (page && gup_must_unshare(vma, flags, page)) {
+		pte_unmap_unlock(ptep, ptl);
+		return ERR_PTR(-EMLINK);
+	}
 	if (!page && pte_devmap(pte) && (flags & FOLL_GET)) {
 		/*
 		 * Only return device mapping pages in the FOLL_GET case since
@@ -872,6 +876,25 @@ retry:
 		page = follow_page_mask(vma, start, foll_flags, &ctx);
 		if (!page) {
 			ret = faultin_page(tsk, vma, start, &foll_flags,
+					   locked);
+			switch (ret) {
+			case 0:
+				goto retry;
+			case -EBUSY:
+				ret = 0;
+				/* FALLTHRU */
+			case -EFAULT:
+			case -ENOMEM:
+			case -EHWPOISON:
+				goto out;
+			case -ENOENT:
+				goto next_page;
+			}
+			BUG();
+		} else if (PTR_ERR(page) == -EMLINK) {
+			unsigned int unshare_flags = foll_flags | FOLL_WRITE;
+
+			ret = faultin_page(tsk, vma, start, &unshare_flags,
 					   locked);
 			switch (ret) {
 			case 0:
@@ -1910,6 +1933,11 @@ static int gup_pte_range(pmd_t pmd, unsigned long addr, unsigned long end,
 			goto pte_unmap;
 		}
 
+		if (gup_must_unshare(NULL, flags | FOLL_GET, page)) {
+			put_page(head);
+			goto pte_unmap;
+		}
+
 		VM_BUG_ON_PAGE(compound_head(page) != head, page);
 
 		SetPageReferenced(page);
@@ -2137,6 +2165,13 @@ static int gup_huge_pmd(pmd_t orig, pmd_t *pmdp, unsigned long addr,
 	}
 
 	if (unlikely(pmd_val(orig) != pmd_val(*pmdp))) {
+		*nr -= refs;
+		while (refs--)
+			put_page(head);
+		return 0;
+	}
+
+	if (gup_must_unshare(NULL, flags | FOLL_GET, head)) {
 		*nr -= refs;
 		while (refs--)
 			put_page(head);

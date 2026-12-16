@@ -213,6 +213,7 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 	struct page *new;
 	pte_t pte;
 	swp_entry_t entry;
+	bool anon_exclusive;
 
 	VM_BUG_ON_PAGE(PageTail(page), page);
 	while (page_vma_mapped_walk(&pvmw)) {
@@ -239,6 +240,7 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 		/*
 		 * Recheck VMA as permissions can change since migration started
 		 */
+		anon_exclusive = pte_swp_exclusive(*pvmw.pte);
 		entry = pte_to_swp_entry(*pvmw.pte);
 		if (is_write_migration_entry(entry))
 			pte = maybe_mkwrite(pte, vma->vm_flags);
@@ -255,9 +257,11 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 			pte = pte_mkhuge(pte);
 			pte = arch_make_huge_pte(pte, vma, new, 0);
 			set_huge_pte_at(vma->vm_mm, pvmw.address, pvmw.pte, pte);
-			if (PageAnon(new))
+			if (PageAnon(new)) {
 				hugepage_add_anon_rmap(new, vma, pvmw.address);
-			else
+				if (anon_exclusive)
+					SetPageAnonExclusive(new);
+			} else
 				page_dup_rmap(new, true);
 		} else
 #endif
@@ -265,7 +269,8 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 			set_pte_at(vma->vm_mm, pvmw.address, pvmw.pte, pte);
 
 			if (PageAnon(new))
-				page_add_anon_rmap(new, vma, pvmw.address, false);
+				do_page_add_anon_rmap(new, vma, pvmw.address,
+						      anon_exclusive ? RMAP_EXCLUSIVE : 0);
 			else
 				page_add_file_rmap(new, false);
 		}
@@ -413,6 +418,8 @@ int migrate_page_move_mapping(struct address_space *mapping,
 		newpage->mapping = page->mapping;
 		if (PageSwapBacked(page))
 			__SetPageSwapBacked(newpage);
+		if (PageAnon(page) && PageAnonExclusive(page))
+			SetPageAnonExclusive(newpage);
 
 		return MIGRATEPAGE_SUCCESS;
 	}
@@ -440,6 +447,8 @@ int migrate_page_move_mapping(struct address_space *mapping,
 	page_ref_add(newpage, hpage_nr_pages(page)); /* add cache reference */
 	if (PageSwapBacked(page)) {
 		__SetPageSwapBacked(newpage);
+		if (PageAnon(page) && PageAnonExclusive(page))
+			SetPageAnonExclusive(newpage);
 		if (PageSwapCache(page)) {
 			int i;
 

@@ -131,6 +131,9 @@ enum pageflags {
 	PG_young,
 	PG_idle,
 #endif
+#ifdef CONFIG_MMU
+	PG_anon_exclusive,	/* Mapped exclusively to a single process */
+#endif
 	__NR_PAGEFLAGS,
 
 	/* Filesystems */
@@ -399,9 +402,11 @@ PAGEFLAG(Unevictable, unevictable, PF_HEAD)
 PAGEFLAG(Mlocked, mlocked, PF_NO_TAIL)
 	__CLEARPAGEFLAG(Mlocked, mlocked, PF_NO_TAIL)
 	TESTSCFLAG(Mlocked, mlocked, PF_NO_TAIL)
+PAGEFLAG(AnonExclusive, anon_exclusive, PF_ANY)
 #else
 PAGEFLAG_FALSE(Mlocked) __CLEARPAGEFLAG_NOOP(Mlocked)
 	TESTSCFLAG_FALSE(Mlocked)
+PAGEFLAG_FALSE(AnonExclusive)
 #endif
 
 #ifdef CONFIG_ARCH_USES_PG_UNCACHED
@@ -814,8 +819,10 @@ static inline void ClearPageSlabPfmemalloc(struct page *page)
 
 #ifdef CONFIG_MMU
 #define __PG_MLOCKED		(1UL << PG_mlocked)
+#define __PG_ANON_EXCLUSIVE	(1UL << PG_anon_exclusive)
 #else
 #define __PG_MLOCKED		0
+#define __PG_ANON_EXCLUSIVE	0
 #endif
 
 /*
@@ -827,7 +834,8 @@ static inline void ClearPageSlabPfmemalloc(struct page *page)
 	 1UL << PG_private	| 1UL << PG_private_2	|	\
 	 1UL << PG_writeback	| 1UL << PG_reserved	|	\
 	 1UL << PG_slab		| 1UL << PG_active 	|	\
-	 1UL << PG_unevictable	| __PG_MLOCKED | LRU_GEN_MASK)
+	 1UL << PG_unevictable	| __PG_MLOCKED | __PG_ANON_EXCLUSIVE | \
+	 LRU_GEN_MASK)
 
 /*
  * Flags checked when a page is prepped for return by the page allocator.
