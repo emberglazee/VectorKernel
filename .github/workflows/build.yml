@@ -96,23 +96,28 @@ jobs:
           set -euo pipefail
           mkdir -p llvm
 
-          for attempt in 1 2 3 4 5; do
-            echo "Download attempt $attempt"
+          TAGS=$(gh release list --repo llvm/llvm-project --exclude-pre-releases --limit 10 --json tagName --jq '.[].tagName')
+          FOUND=false
+
+          for tag in $TAGS; do
+            echo "Trying LLVM release $tag"
             rm -f llvm.tar.xz
-            if gh release download \
+            if gh release download "$tag" \
                  --repo llvm/llvm-project \
                  --pattern 'LLVM-*-Linux-X64.tar.xz' \
                  --output llvm.tar.xz \
                && xz -t llvm.tar.xz; then
-              echo "Download verified"
+              echo "Download verified for $tag"
+              FOUND=true
               break
             fi
-            if [ "$attempt" = "5" ]; then
-              echo "::error::LLVM download failed after 5 attempts"
-              exit 1
-            fi
-            sleep $((attempt * 10))
+            echo "Asset not available for $tag, falling back to previous release..."
           done
+
+          if [ "$FOUND" != "true" ]; then
+            echo "::error::LLVM download failed across recent releases"
+            exit 1
+          fi
 
           tar -xJf llvm.tar.xz --strip-components=1 -C llvm
           rm llvm.tar.xz

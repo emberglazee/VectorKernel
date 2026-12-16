@@ -175,6 +175,8 @@ void __delete_from_swap_cache(struct page *page, swp_entry_t entry)
 		xas_next(&xas);
 	}
 	ClearPageSwapCache(page);
+	if (!page_mapped(page))
+		ClearPageAnonExclusive(page);
 	address_space->nrpages -= nr;
 	__mod_node_page_state(page_pgdat(page), NR_FILE_PAGES, -nr);
 	ADD_CACHE_INFO(del_total, nr);

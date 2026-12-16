@@ -1857,7 +1857,8 @@ unsigned int count_swap_pages(int type, int free)
 
 static inline int pte_same_as_swp(pte_t pte, pte_t swp_pte)
 {
-	return pte_same(pte_swp_clear_soft_dirty(pte), swp_pte);
+	return pte_same(pte_swp_clear_exclusive(pte_swp_clear_soft_dirty(pte)),
+			swp_pte);
 }
 
 /*
@@ -1872,6 +1873,7 @@ static int unuse_pte(struct vm_area_struct *vma, pmd_t *pmd,
 	struct mem_cgroup *memcg;
 	spinlock_t *ptl;
 	pte_t *pte;
+	bool exclusive;
 	int ret = 1;
 
 	swapcache = page;
@@ -1891,6 +1893,7 @@ static int unuse_pte(struct vm_area_struct *vma, pmd_t *pmd,
 		ret = 0;
 		goto out;
 	}
+	exclusive = pte_swp_exclusive(*pte);
 
 	dec_mm_counter(vma->vm_mm, MM_SWAPENTS);
 	inc_mm_counter(vma->vm_mm, MM_ANONPAGES);
@@ -1898,7 +1901,8 @@ static int unuse_pte(struct vm_area_struct *vma, pmd_t *pmd,
 	set_pte_at(vma->vm_mm, addr, pte,
 		   pte_mkold(mk_pte(page, vma->vm_page_prot)));
 	if (page == swapcache) {
-		page_add_anon_rmap(page, vma, addr, false);
+		do_page_add_anon_rmap(page, vma, addr,
+				      exclusive ? RMAP_EXCLUSIVE : 0);
 		mem_cgroup_commit_charge(page, memcg, true, false);
 	} else { /* ksm created a completely new copy */
 		page_add_new_anon_rmap(page, vma, addr, false);
