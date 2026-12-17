@@ -551,7 +551,7 @@ __vma_link(struct mm_struct *mm, struct vm_area_struct *vma,
 static int vma_link(struct mm_struct *mm, struct vm_area_struct *vma,
 			struct vm_area_struct *prev)
 {
-	MA_STATE(mas, &mm->mm_mt, 0, 0);
+	MA_STATE(mas, &mm->mm_mt, vma->vm_start, vma->vm_end - 1);
 	struct address_space *mapping = NULL;
 
 	if (mas_preallocate(&mas, vma, GFP_KERNEL))
@@ -705,8 +705,29 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
 		}
 	}
 
-	if (mas_preallocate(&mas, vma, GFP_KERNEL))
-		return -ENOMEM;
+	if (start > vma->vm_start) {
+		mas_set_range(&mas, vma->vm_start, start - 1);
+		if (mas_preallocate(&mas, NULL, GFP_KERNEL))
+			return -ENOMEM;
+	} else if (end < vma->vm_end && (vma->vm_end + adjust_next != end) &&
+		   (!insert || insert->vm_start != end)) {
+		mas_set_range(&mas, end, vma->vm_end - 1);
+		if (mas_preallocate(&mas, NULL, GFP_KERNEL))
+			return -ENOMEM;
+	} else if (start != vma->vm_start || end != vma->vm_end) {
+		mas_set_range(&mas, start, end - 1);
+		if (mas_preallocate(&mas, vma, GFP_KERNEL))
+			return -ENOMEM;
+	} else if (adjust_next) {
+		mas_set_range(&mas, next->vm_start + adjust_next,
+			      next->vm_end - 1);
+		if (mas_preallocate(&mas, next, GFP_KERNEL))
+			return -ENOMEM;
+	} else if (insert) {
+		mas_set_range(&mas, insert->vm_start, insert->vm_end - 1);
+		if (mas_preallocate(&mas, insert, GFP_KERNEL))
+			return -ENOMEM;
+	}
 
 	vma_adjust_trans_huge(orig_vma, start, end, adjust_next);
 	if (file) {
@@ -2247,6 +2268,7 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 		/* Check that both stack segments have the same anon_vma? */
 	}
 
+	mas_set_range(&mas, vma->vm_start, address - 1);
 	if (mas_preallocate(&mas, vma, GFP_KERNEL))
 		return -ENOMEM;
 
@@ -2336,6 +2358,7 @@ int expand_downwards(struct vm_area_struct *vma,
 			return -ENOMEM;
 	}
 
+	mas_set_range(&mas, address, vma->vm_end - 1);
 	if (mas_preallocate(&mas, vma, GFP_KERNEL))
 		return -ENOMEM;
 
@@ -2692,10 +2715,6 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 	if (vma->vm_start >= end)
 		return 0;
 
-	mas_set_range(&mas, start, end - 1);
-	if (mas_preallocate(&mas, vma, GFP_KERNEL))
-		return -ENOMEM;
-
 	/*
 	 * If we need to split any vma, do it now to save pain later.
 	 *
@@ -2727,6 +2746,10 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 			goto split_failed;
 	}
 	vma = __vma_next(mm, prev);
+
+	mas_set_range(&mas, start, end - 1);
+	if (mas_preallocate(&mas, NULL, GFP_KERNEL))
+		return -ENOMEM;
 
 	if (unlikely(uf)) {
 		/*
