@@ -2380,6 +2380,9 @@ int expand_downwards(struct vm_area_struct *vma,
 	int error = 0;
 	MA_STATE(mas, &mm->mm_mt, 0, 0);
 
+	if (!(vma->vm_flags & VM_GROWSDOWN))
+		return -EFAULT;
+
 	validate_mm(mm);
 	address &= PAGE_MASK;
 	if (address < mmap_min_addr)
