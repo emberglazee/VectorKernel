@@ -3191,7 +3191,11 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	dequeue_load_avg(cfs_rq, se);
 
 	if (se->on_rq) {
+		bool protect = curr && (se->vlag == se->deadline);
+
 		reweight_eevdf(se, avruntime, weight);
+		if (protect)
+			se->vlag = se->deadline;
 	} else {
 		/*
 		 * Because we keep se->vlag = V - v_i, while: lag_i = w_i*(V - v_i),
