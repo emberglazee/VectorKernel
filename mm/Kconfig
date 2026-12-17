@@ -819,7 +819,7 @@ config ARCH_SUPPORTS_PER_VMA_LOCK
 config PER_VMA_LOCK
 	bool "Per-vma locks"
 	depends on ARCH_SUPPORTS_PER_VMA_LOCK && MMU && SMP
-	default y
+	default n
 	help
 	  Allow per-vma locking during page faults.
 

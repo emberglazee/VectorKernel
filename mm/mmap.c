@@ -2906,6 +2906,7 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 		struct vm_area_struct *tmp = vma;
 		while (tmp && tmp->vm_start < end) {
 			if (tmp->vm_flags & VM_LOCKED) {
+				vma_start_write(tmp);
 				mm->locked_vm -= vma_pages(tmp);
 				munlock_vma_pages_all(tmp);
 			}

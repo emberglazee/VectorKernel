@@ -576,6 +576,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	if (retval)
 		goto out;
 
+	mt_clear_in_rcu(&mm->mm_mt);
 	prev = NULL;
 	mas_for_each(&mas, mpnt, ULONG_MAX) {
 		struct file *file;
@@ -686,6 +687,8 @@ loop_out:
 	mas_destroy(&mas);
 	if (retval)
 		__mt_destroy(&mm->mm_mt);
+	else
+		mt_set_in_rcu(&mm->mm_mt);
 out:
 	mmap_write_unlock(mm);
 	flush_tlb_mm(oldmm);

@@ -1041,6 +1041,7 @@ static void collapse_huge_page(struct mm_struct *mm,
 	if (mm_find_pmd(mm, address) != pmd)
 		goto out;
 
+	vma_start_write(vma);
 	anon_vma_lock_write(vma->anon_vma);
 
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, NULL, mm,
@@ -1510,6 +1511,7 @@ static void retract_page_tables(struct address_space *mapping, pgoff_t pgoff)
 					mmap_write_unlock(mm);
 					continue;
 				}
+				vma_start_write(vma);
 				mmu_notifier_range_init(&range,
 							MMU_NOTIFY_CLEAR, 0,
 							NULL, mm, addr,
