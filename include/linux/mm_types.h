@@ -564,6 +564,7 @@ struct mm_struct {
 	unsigned long cpu_bitmap[];
 };
 
+/* MT_FLAGS_USE_RCU will be re-enabled when Per-VMA locks are added */
 #define MM_MT_FLAGS	(MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN)
 extern struct mm_struct init_mm;
 
