@@ -1009,6 +1009,13 @@ can_vma_merge_after(struct vm_area_struct *vma, unsigned long vm_flags,
  * parameter) may establish ptes with the wrong permissions of NNNN
  * instead of the right permissions of XXXX.
  */
+static inline int check_split(struct vm_area_struct *vma, unsigned long addr)
+{
+	if (!vma->vm_ops || !vma->vm_ops->split)
+		return 0;
+	return vma->vm_ops->split(vma, addr);
+}
+
 static struct vm_area_struct *__vma_merge(struct vma_iterator *vmi, struct mm_struct *mm,
 			struct vm_area_struct *prev, unsigned long addr,
 			unsigned long end, unsigned long vm_flags,
@@ -1104,6 +1111,7 @@ static struct vm_area_struct *__vma_merge(struct vma_iterator *vmi, struct mm_st
 					err = -EINVAL;
 				remove = curr;
 			} else {			/* case 5 */
+				err = check_split(curr, end);
 				adjust = curr;
 				adj_start = (end - curr->vm_start);
 			}
@@ -1113,10 +1121,12 @@ static struct vm_area_struct *__vma_merge(struct vma_iterator *vmi, struct mm_st
 	} else { /* merge_next */
 		res = next;
 		if (prev && addr < prev->vm_end) {	/* case 4 */
+			err = check_split(prev, addr);
 			vma_end = addr;
 			adjust = next;
 			adj_start = -(prev->vm_end - addr);
-			err = dup_anon_vma(next, prev, &anon_dup);
+			if (!err)
+				err = dup_anon_vma(next, prev, &anon_dup);
 		} else {
 			/*
 			 * Note that cases 3 and 8 are the ONLY ones where prev
@@ -2665,11 +2675,9 @@ int __split_vma(struct vma_iterator *vmi, struct vm_area_struct *vma,
 
 	validate_mm_mt(vma->vm_mm);
 
-	if (vma->vm_ops && vma->vm_ops->split) {
-		err = vma->vm_ops->split(vma, addr);
-		if (err)
-			return err;
-	}
+	err = check_split(vma, addr);
+	if (err)
+		return err;
 
 	new = vm_area_dup(vma);
 	if (!new)
