@@ -289,6 +289,12 @@ struct vm_userfaultfd_ctx {
 struct vm_userfaultfd_ctx {};
 #endif /* CONFIG_USERFAULTFD */
 
+#ifdef CONFIG_PER_VMA_LOCK
+struct vma_lock {
+	struct rw_semaphore lock;
+};
+#endif
+
 /*
  * This struct describes a virtual memory area. There is one of these
  * per VM-area/task. A VM area is any part of the process virtual memory
@@ -298,9 +304,15 @@ struct vm_userfaultfd_ctx {};
 struct vm_area_struct {
 	/* The first cache line has the info for VMA tree walking. */
 
-	unsigned long vm_start;		/* Our start address within vm_mm. */
-	unsigned long vm_end;		/* The first byte after our end address
-					   within vm_mm. */
+	union {
+		struct {
+			/* VMA covers [vm_start; vm_end) addresses within mm */
+			unsigned long vm_start;		/* Our start address within vm_mm. */
+			unsigned long vm_end;		/* The first byte after our end address
+							   within vm_mm. */
+		};
+		struct rcu_head vm_rcu;	/* Used for deferred freeing. */
+	};
 
 	/* linked list of VM areas per task, sorted by address */
 	struct vm_area_struct *vm_next, *vm_prev;
@@ -356,6 +368,21 @@ struct vm_area_struct {
 	struct mempolicy *vm_policy;	/* NUMA policy for the VMA */
 #endif
 	struct vm_userfaultfd_ctx vm_userfaultfd_ctx;
+
+#ifdef CONFIG_PER_VMA_LOCK
+	/*
+	 * Can only be written (using WRITE_ONCE()) while holding both:
+	 *  - mmap_lock (in write mode)
+	 *  - vm_lock->lock (in write mode)
+	 */
+	int vm_lock_seq;
+	struct vma_lock *vm_lock;
+	/*
+	 * Flag to indicate areas detached from the mm->mm_mt tree.
+	 * Unmodified unless the VMA is write-locked.
+	 */
+	bool detached;
+#endif
 
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
@@ -438,6 +465,14 @@ struct mm_struct {
 			struct rw_semaphore mmap_lock;
 			struct rw_semaphore mmap_sem;
 		};
+#ifdef CONFIG_PER_VMA_LOCK
+		/*
+		 * Sequence number of the mmap_lock write lock.
+		 * Incremented every time mmap_lock is write-unlocked or
+		 * downgraded. Protected by mmap_lock in write mode.
+		 */
+		int mm_lock_seq;
+#endif
 
 		struct list_head mmlist; /* List of maybe swapped mm's.	These
 					  * are globally strung together off
@@ -564,8 +599,7 @@ struct mm_struct {
 	unsigned long cpu_bitmap[];
 };
 
-/* MT_FLAGS_USE_RCU will be re-enabled when Per-VMA locks are added */
-#define MM_MT_FLAGS	(MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN)
+#define MM_MT_FLAGS	(MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN | MT_FLAGS_USE_RCU)
 extern struct mm_struct init_mm;
 
 struct vma_iterator {

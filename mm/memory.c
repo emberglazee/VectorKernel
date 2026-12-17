@@ -4291,6 +4291,76 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 }
 EXPORT_SYMBOL_GPL(handle_mm_fault);
 
+#ifdef CONFIG_PER_VMA_LOCK
+/*
+ * __vma_start_write() - out-of-line slowpath for vma_start_write()
+ */
+void __vma_start_write(struct vm_area_struct *vma, int mm_lock_seq)
+{
+	down_write(&vma->vm_lock->lock);
+	/*
+	 * We should use WRITE_ONCE() here because we can have concurrent readers
+	 * from the early optimization in vma_start_read().
+	 */
+	WRITE_ONCE(vma->vm_lock_seq, mm_lock_seq);
+	up_write(&vma->vm_lock->lock);
+}
+EXPORT_SYMBOL_GPL(__vma_start_write);
+
+/*
+ * lock_vma_under_rcu() - Look up and read-lock a VMA under RCU.
+ * @mm: The process address space.
+ * @address: The faulting user address.
+ *
+ * Return: The read-locked VMA if found and safe to use, %NULL otherwise.
+ */
+struct vm_area_struct *lock_vma_under_rcu(struct mm_struct *mm,
+					  unsigned long address)
+{
+	MA_STATE(mas, &mm->mm_mt, address, address);
+	struct vm_area_struct *vma;
+
+	rcu_read_lock();
+	vma = mas_walk(&mas);
+	if (!vma)
+		goto inval;
+
+	if (!vma_start_read(vma))
+		goto inval;
+
+	/*
+	 * Due to the possibility of user space racing with mmap_write_lock
+	 * and detaching the vma, check if the vma was detached.
+	 */
+	if (unlikely(vma->detached)) {
+		vma_end_read(vma);
+		goto inval;
+	}
+
+	/*
+	 * Check if the vma has changed after locking it.
+	 */
+	if (unlikely(vma->vm_mm != mm)) {
+		vma_end_read(vma);
+		goto inval;
+	}
+
+	/*
+	 * Check if the vma has been shrunk/moved after we found it.
+	 */
+	if (unlikely(address < vma->vm_start || address >= vma->vm_end)) {
+		vma_end_read(vma);
+		goto inval;
+	}
+
+	rcu_read_unlock();
+	return vma;
+inval:
+	rcu_read_unlock();
+	return NULL;
+}
+#endif /* CONFIG_PER_VMA_LOCK */
+
 #ifndef __PAGETABLE_P4D_FOLDED
 /*
  * Allocate p4d page table.
