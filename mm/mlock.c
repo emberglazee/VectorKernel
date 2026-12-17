@@ -543,13 +543,17 @@ static int mlock_fixup(struct vm_area_struct *vma, struct vm_area_struct **prev,
 	}
 
 	if (start != vma->vm_start) {
-		ret = split_vma(mm, vma, start, 1);
+		VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+		ret = split_vma(&vmi, vma, start, 1);
 		if (ret)
 			goto out;
 	}
 
 	if (end != vma->vm_end) {
-		ret = split_vma(mm, vma, end, 0);
+		VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+		ret = split_vma(&vmi, vma, end, 0);
 		if (ret)
 			goto out;
 	}

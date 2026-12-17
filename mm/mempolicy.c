@@ -766,12 +766,16 @@ static int mbind_range(struct mm_struct *mm, unsigned long start,
 			goto replace;
 		}
 		if (vma->vm_start != vmstart) {
-			err = split_vma(vma->vm_mm, vma, vmstart, 1);
+			VMA_ITERATOR(vmi, vma->vm_mm, vma->vm_start);
+
+			err = split_vma(&vmi, vma, vmstart, 1);
 			if (err)
 				goto out;
 		}
 		if (vma->vm_end != vmend) {
-			err = split_vma(vma->vm_mm, vma, vmend, 0);
+			VMA_ITERATOR(vmi, vma->vm_mm, vma->vm_start);
+
+			err = split_vma(&vmi, vma, vmend, 0);
 			if (err)
 				goto out;
 		}

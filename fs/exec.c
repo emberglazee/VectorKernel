@@ -660,8 +660,13 @@ static int shift_arg_pages(struct vm_area_struct *vma, unsigned long shift)
 	/*
 	 * cover the whole range: [new_start, old_end)
 	 */
-	if (vma_adjust(vma, new_start, old_end, vma->vm_pgoff, NULL))
-		return -ENOMEM;
+	{
+		VMA_ITERATOR(vmi, mm, new_start);
+
+		if (vma_expand(&vmi, vma, new_start, old_end,
+			       vma->vm_pgoff, NULL))
+			return -ENOMEM;
+	}
 
 	/*
 	 * move the page tables downwards, on failure we rely on
@@ -692,11 +697,13 @@ static int shift_arg_pages(struct vm_area_struct *vma, unsigned long shift)
 	tlb_finish_mmu(&tlb, old_start, old_end);
 
 	/*
-	 * Shrink the vma to just the new range.  Always succeeds.
+	 * Shrink the vma to just the new range.
 	 */
-	vma_adjust(vma, new_start, new_end, vma->vm_pgoff, NULL);
+	{
+		VMA_ITERATOR(vmi, mm, new_start);
 
-	return 0;
+		return vma_shrink(&vmi, vma, new_start, new_end, vma->vm_pgoff);
+	}
 }
 
 /*

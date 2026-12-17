@@ -439,13 +439,17 @@ mprotect_fixup(struct vm_area_struct *vma, struct vm_area_struct **pprev,
 	*pprev = vma;
 
 	if (start != vma->vm_start) {
-		error = split_vma(mm, vma, start, 1);
+		VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+		error = split_vma(&vmi, vma, start, 1);
 		if (error)
 			goto fail;
 	}
 
 	if (end != vma->vm_end) {
-		error = split_vma(mm, vma, end, 0);
+		VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+		error = split_vma(&vmi, vma, end, 0);
 		if (error)
 			goto fail;
 	}

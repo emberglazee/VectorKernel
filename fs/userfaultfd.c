@@ -1482,12 +1482,16 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 			goto next;
 		}
 		if (vma->vm_start < start) {
-			ret = split_vma(mm, vma, start, 1);
+			VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+			ret = split_vma(&vmi, vma, start, 1);
 			if (ret)
 				break;
 		}
 		if (vma->vm_end > end) {
-			ret = split_vma(mm, vma, end, 0);
+			VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+			ret = split_vma(&vmi, vma, end, 0);
 			if (ret)
 				break;
 		}
@@ -1655,12 +1659,16 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
 			goto next;
 		}
 		if (vma->vm_start < start) {
-			ret = split_vma(mm, vma, start, 1);
+			VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+			ret = split_vma(&vmi, vma, start, 1);
 			if (ret)
 				break;
 		}
 		if (vma->vm_end > end) {
-			ret = split_vma(mm, vma, end, 0);
+			VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+			ret = split_vma(&vmi, vma, end, 0);
 			if (ret)
 				break;
 		}
