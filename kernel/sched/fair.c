@@ -10298,10 +10298,19 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 						   &continue_balancing);
 
 			domain_cost = sched_clock_cpu(this_cpu) - t0;
-			if (domain_cost > sd->max_newidle_lb_cost)
-				sd->max_newidle_lb_cost = domain_cost;
-
 			curr_cost += domain_cost;
+
+			/*
+			 * Failing newidle means it is not effective;
+			 * bump the cost so we end up doing less of it.
+			 */
+			if (!pulled_task)
+				domain_cost = max(domain_cost,
+						  (3 * sd->max_newidle_lb_cost) / 2);
+
+			if (domain_cost > sd->max_newidle_lb_cost)
+				sd->max_newidle_lb_cost = min(domain_cost,
+					(u64)sysctl_sched_migration_cost + 200);
 		}
 
 		update_next_balance(sd, &next_balance);
