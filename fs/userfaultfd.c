@@ -775,6 +775,8 @@ void mremap_userfaultfd_complete(struct vm_userfaultfd_ctx *vm_ctx,
 		return;
 
 	if (to & ~PAGE_MASK) {
+		atomic_dec(&ctx->mmap_changing);
+		VM_WARN_ON_ONCE(atomic_read(&ctx->mmap_changing) < 0);
 		userfaultfd_ctx_put(ctx);
 		return;
 	}
