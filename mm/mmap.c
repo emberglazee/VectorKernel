@@ -532,22 +532,18 @@ __vma_link(struct mm_struct *mm, struct vm_area_struct *vma,
 	__vma_link_list(mm, vma, prev);
 }
 
-static int vma_link(struct mm_struct *mm, struct vm_area_struct *vma,
-			struct vm_area_struct *prev)
+static void __vma_link_vmi(struct mm_struct *mm, struct vma_iterator *vmi,
+			   struct vm_area_struct *vma,
+			   struct vm_area_struct *prev)
 {
-	VMA_ITERATOR(vmi, mm, 0);
 	struct address_space *mapping = NULL;
-
-	vma_iter_config(&vmi, vma->vm_start, vma->vm_end);
-	if (vma_iter_prealloc(&vmi, vma))
-		return -ENOMEM;
 
 	if (vma->vm_file) {
 		mapping = vma->vm_file->f_mapping;
 		i_mmap_lock_write(mapping);
 	}
 
-	vma_iter_store(&vmi, vma);
+	vma_iter_store(vmi, vma);
 	__vma_link(mm, vma, prev);
 	if (!vma->vm_next)
 		mm->highest_vm_end = vm_end_gap(vma);
@@ -558,6 +554,18 @@ static int vma_link(struct mm_struct *mm, struct vm_area_struct *vma,
 
 	mm->map_count++;
 	validate_mm(mm);
+}
+
+static int vma_link(struct mm_struct *mm, struct vm_area_struct *vma,
+			struct vm_area_struct *prev)
+{
+	VMA_ITERATOR(vmi, mm, 0);
+
+	vma_iter_config(&vmi, vma->vm_start, vma->vm_end);
+	if (vma_iter_prealloc(&vmi, vma))
+		return -ENOMEM;
+
+	__vma_link_vmi(mm, &vmi, vma, prev);
 	return 0;
 }
 
@@ -1704,15 +1712,15 @@ static inline int accountable_mapping(struct file *file, vm_flags_t vm_flags)
 	return (vm_flags & (VM_NORESERVE | VM_SHARED | VM_WRITE)) == VM_WRITE;
 }
 
-unsigned long mmap_region(struct file *file, unsigned long addr,
+static unsigned long __mmap_region(struct file *file, unsigned long addr,
 		unsigned long len, vm_flags_t vm_flags, unsigned long pgoff,
 		struct list_head *uf)
 {
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma, *prev, *merge;
-	bool writable_file_mapping = false;
 	int error;
 	unsigned long charged = 0;
+	VMA_ITERATOR(vmi, mm, addr);
 
 	validate_mm_mt(mm);
 	/* Check against address space limit. */
@@ -1746,13 +1754,8 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 	/*
 	 * Can we just expand an old mapping?
 	 */
-	{
-		VMA_ITERATOR(vmi, mm, addr);
-
-		vma = vma_merge(&vmi, mm, prev, addr, addr + len, vm_flags,
-				NULL, file, pgoff, NULL, NULL_VM_UFFD_CTX,
-				NULL);
-	}
+	vma = vma_merge(&vmi, mm, prev, addr, addr + len, vm_flags,
+			NULL, file, pgoff, NULL, NULL_VM_UFFD_CTX, NULL);
 	if (vma)
 		goto out;
 
@@ -1773,38 +1776,42 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 	vma->vm_page_prot = vm_get_page_prot(vm_flags);
 	vma->vm_pgoff = pgoff;
 
+	vma_iter_config(&vmi, vma->vm_start, vma->vm_end);
+	if (vma_iter_prealloc(&vmi, vma)) {
+		error = -ENOMEM;
+		goto free_vma;
+	}
+
 	if (file) {
 		if (vm_flags & VM_DENYWRITE) {
 			error = deny_write_access(file);
 			if (error)
-				goto free_vma;
+				goto free_iter_vma;
 		}
 
 		/* ->mmap() can change vma->vm_file, but must guarantee that
-		 * vma_link() below can deny write-access if VM_DENYWRITE is set
-		 * and map writably if VM_SHARED is set. This usually means the
-		 * new file must not have been exposed to user-space, yet.
+		 * __vma_link_vmi() below can deny write-access if VM_DENYWRITE
+		 * is set and map writably if VM_SHARED is set. This usually
+		 * means the new file must not have been exposed to user-space,
+		 * yet.
 		 */
 		vma->vm_file = get_file(file);
 		error = call_mmap(file, vma);
 		if (error)
-			goto unmap_and_free_vma;
+			goto unmap_and_free_file_vma;
 
-		if (vma_is_shared_maywrite(vma)) {
-			error = mapping_map_writable(file->f_mapping);
-			if (error)
-				goto close_and_free_vma;
-
-			writable_file_mapping = true;
-		}
+		/* Drivers should not permit writability when previously disallowed. */
+		VM_WARN_ON_ONCE(vm_flags != vma->vm_flags &&
+				!(vm_flags & VM_MAYWRITE) &&
+				(vma->vm_flags & VM_MAYWRITE));
 
 		/* If vm_flags changed after call_mmap(), we should try merge vma again
 		 * as we may succeed this time.
 		 */
 		if (unlikely(vm_flags != vma->vm_flags && prev)) {
-			VMA_ITERATOR(vmi, mm, vma->vm_start);
+			VMA_ITERATOR(merge_vmi, mm, vma->vm_start);
 
-			merge = vma_merge(&vmi, mm, prev, vma->vm_start,
+			merge = vma_merge(&merge_vmi, mm, prev, vma->vm_start,
 				vma->vm_end, vma->vm_flags, NULL, vma->vm_file,
 				vma->vm_pgoff, NULL, NULL_VM_UFFD_CTX,
 				vma_get_anon_name(vma));
@@ -1821,6 +1828,7 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 				 */
 				addr = vma->vm_start;
 				vm_flags = vma->vm_flags;
+				vma_iter_free(&vmi);
 				goto unmap_writable;
 			}
 		}
@@ -1829,8 +1837,6 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 		 *
 		 * Answer: Yes, several device drivers can do it in their
 		 *         f_op->mmap method. -DaveM
-		 * Bug: If addr is changed, prev, rb_link, rb_parent should
-		 *      be updated for vma_link()
 		 */
 		WARN_ON_ONCE(addr != vma->vm_start);
 
@@ -1839,32 +1845,20 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 	} else if (vm_flags & VM_SHARED) {
 		error = shmem_zero_setup(vma);
 		if (error)
-			goto free_vma;
+			goto free_iter_vma;
 	} else {
 		vma_set_anonymous(vma);
 	}
 
-	/* Allow architectures to sanity-check the vm_flags */
-	if (!arch_validate_flags(vma->vm_flags)) {
-		error = -EINVAL;
-		if (file)
-			goto unmap_and_free_vma;
-		else
-			goto free_vma;
-	}
+#ifdef CONFIG_SPARC64
+	/* TODO: Fix SPARC ADI! */
+	WARN_ON_ONCE(!arch_validate_flags(vma->vm_flags));
+#endif
 
-	if (vma_link(mm, vma, prev)) {
-		error = -ENOMEM;
-		if (file)
-			goto unmap_and_free_vma;
-		else
-			goto free_vma;
-	}
+	__vma_link_vmi(mm, &vmi, vma, prev);
 	/* Once vma denies write, undo our temporary denial count */
 	if (file) {
 unmap_writable:
-		if (writable_file_mapping)
-			mapping_unmap_writable(file->f_mapping);
 		if (vm_flags & VM_DENYWRITE)
 			allow_write_access(file);
 	}
@@ -1899,19 +1893,16 @@ out:
 	validate_mm_mt(mm);
 	return addr;
 
-close_and_free_vma:
-	if (vma->vm_ops && vma->vm_ops->close)
-		vma->vm_ops->close(vma);
-unmap_and_free_vma:
+unmap_and_free_file_vma:
+	fput(vma->vm_file);
 	vma->vm_file = NULL;
-	fput(file);
 
 	/* Undo any partial mapping done by a device driver. */
 	unmap_region(mm, vma, prev, vma->vm_start, vma->vm_end);
-	if (writable_file_mapping)
-		mapping_unmap_writable(file->f_mapping);
 	if (vm_flags & VM_DENYWRITE)
 		allow_write_access(file);
+free_iter_vma:
+	vma_iter_free(&vmi);
 free_vma:
 	vm_area_free(vma);
 unacct_error:
@@ -1919,6 +1910,36 @@ unacct_error:
 		vm_unacct_memory(charged);
 	validate_mm_mt(mm);
 	return error;
+}
+
+unsigned long mmap_region(struct file *file, unsigned long addr,
+			  unsigned long len, vm_flags_t vm_flags,
+			  unsigned long pgoff, struct list_head *uf)
+{
+	unsigned long ret;
+	bool writable_file_mapping = false;
+
+	/* Allow architectures to sanity-check the vm_flags. */
+	if (!arch_validate_flags(vm_flags))
+		return -EINVAL;
+
+	/* Map writable and ensure this isn't a sealed memfd. */
+	if (file && ((vm_flags & (VM_SHARED | VM_MAYWRITE)) ==
+		     (VM_SHARED | VM_MAYWRITE))) {
+		int error = mapping_map_writable(file->f_mapping);
+
+		if (error)
+			return error;
+		writable_file_mapping = true;
+	}
+
+	ret = __mmap_region(file, addr, len, vm_flags, pgoff, uf);
+
+	/* Clear our write mapping regardless of error. */
+	if (writable_file_mapping)
+		mapping_unmap_writable(file->f_mapping);
+
+	return ret;
 }
 
 /* unmapped_area() Find an area between the low_limit and the high_limit with
