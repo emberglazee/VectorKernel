@@ -2103,6 +2103,25 @@ get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 EXPORT_SYMBOL(get_unmapped_area);
 
 /**
+ * find_vma_intersection() - Look up the first VMA which intersects the interval
+ * @mm: The process address space.
+ * @start_addr: The inclusive start user address.
+ * @end_addr: The exclusive end user address.
+ *
+ * Returns: The first VMA within the provided range, %NULL otherwise.  Assumes
+ * start_addr < end_addr.
+ */
+struct vm_area_struct *find_vma_intersection(struct mm_struct *mm,
+					     unsigned long start_addr,
+					     unsigned long end_addr)
+{
+	unsigned long index = start_addr;
+
+	return mt_find(&mm->mm_mt, &index, end_addr - 1);
+}
+EXPORT_SYMBOL(find_vma_intersection);
+
+/**
  * find_vma() - Find the VMA for a given address, or the next vma.
  * @mm: The mm_struct to check
  * @addr: The address
@@ -2981,6 +3000,7 @@ out:
 	return 0;
 
 no_vma_link:
+	vm_unacct_memory(len >> PAGE_SHIFT);
 	vm_area_free(vma);
 	return -ENOMEM;
 }
@@ -3086,6 +3106,7 @@ void exit_mmap(struct mm_struct *mm)
 
 destroy:
 	trace_exit_mmap(mm);
+	mt_clear_in_rcu(&mm->mm_mt);
 	__mt_destroy(&mm->mm_mt);
 	set_bit(MMF_OOM_SKIP, &mm->flags);
 	up_write(&mm->mmap_sem);
@@ -3142,7 +3163,8 @@ int insert_vm_struct(struct mm_struct *mm, struct vm_area_struct *vma)
 	}
 
 	if (vma_link(mm, vma, prev)) {
-		vm_unacct_memory(charged);
+		if (vma->vm_flags & VM_ACCOUNT)
+			vm_unacct_memory(charged);
 		return -ENOMEM;
 	}
 
