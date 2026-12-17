@@ -2351,9 +2351,14 @@ static int prctl_update_vma_anon_name(struct vm_area_struct *vma,
 	}
 
 	pgoff = vma->vm_pgoff + ((start - vma->vm_start) >> PAGE_SHIFT);
-	*prev = vma_merge(mm, *prev, start, end, vma->vm_flags, vma->anon_vma,
-				vma->vm_file, pgoff, vma_policy(vma),
-				vma->vm_userfaultfd_ctx, name_addr);
+	{
+		VMA_ITERATOR(vmi, mm, start);
+
+		*prev = vma_merge(&vmi, mm, *prev, start, end, vma->vm_flags,
+				  vma->anon_vma, vma->vm_file, pgoff,
+				  vma_policy(vma), vma->vm_userfaultfd_ctx,
+				  name_addr);
+	}
 	if (*prev) {
 		vma = *prev;
 		goto success;
@@ -2362,13 +2367,17 @@ static int prctl_update_vma_anon_name(struct vm_area_struct *vma,
 	*prev = vma;
 
 	if (start != vma->vm_start) {
-		error = split_vma(mm, vma, start, 1);
+		VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+		error = split_vma(&vmi, vma, start, 1);
 		if (error)
 			goto out;
 	}
 
 	if (end != vma->vm_end) {
-		error = split_vma(mm, vma, end, 0);
+		VMA_ITERATOR(vmi, mm, vma->vm_start);
+
+		error = split_vma(&vmi, vma, end, 0);
 		if (error)
 			goto out;
 	}

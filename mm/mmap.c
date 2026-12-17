@@ -826,8 +826,10 @@ int vma_expand(struct vma_iterator *vmi, struct vm_area_struct *vma,
 	return 0;
 
 nomem:
-	if (anon_dup)
+	if (anon_dup) {
 		unlink_anon_vmas(anon_dup);
+		anon_dup->anon_vma = NULL;
+	}
 	return -ENOMEM;
 }
 
@@ -1178,8 +1180,10 @@ struct vm_area_struct *vma_merge(struct vma_iterator *vmi, struct mm_struct *mm,
 	return res;
 
 prealloc_fail:
-	if (anon_dup)
+	if (anon_dup) {
 		unlink_anon_vmas(anon_dup);
+		anon_dup->anon_vma = NULL;
+	}
 
 	vma_iter_set(vmi, addr);
 	vma_iter_load(vmi);
