@@ -2767,6 +2767,8 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 	unsigned long end;
 	struct vm_area_struct *vma, *prev, *last;
 	int error = -ENOMEM;
+	struct list_head *uf_unmaps;
+	LIST_HEAD(uf_new_unmaps);
 	MA_STATE(mas, &mm->mm_mt, 0, 0);
 
 	if ((offset_in_page(start)) || start > TASK_SIZE || len > TASK_SIZE-start)
@@ -2836,6 +2838,7 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 		return -ENOMEM;
 
 	if (unlikely(uf)) {
+		uf_unmaps = &uf_new_unmaps;
 		/*
 		 * If userfaultfd_unmap_prep returns an error the vmas
 		 * will remain splitted, but userland will get a
@@ -2845,7 +2848,7 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 		 * split, despite we could. This is unlikely enough
 		 * failure that it's not worth optimizing it for.
 		 */
-		error = userfaultfd_unmap_prep(vma, start, end, uf);
+		error = userfaultfd_unmap_prep(vma, start, end, uf_unmaps);
 		if (error)
 			goto userfaultfd_error;
 	}
@@ -2877,11 +2880,15 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 	/* Fix up all other VM information */
 	remove_vma_list(mm, vma);
 
+	if (uf)
+		list_splice_tail(&uf_new_unmaps, uf);
+
 	return downgrade ? 1 : 0;
 
 map_count_exceeded:
 split_failed:
 userfaultfd_error:
+	userfaultfd_unmap_abort(&uf_new_unmaps);
 	mas_destroy(&mas);
 	return error;
 }
