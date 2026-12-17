@@ -493,6 +493,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 	const int grows = prot & (PROT_GROWSDOWN|PROT_GROWSUP);
 	const bool rier = (current->personality & READ_IMPLIES_EXEC) &&
 				(prot & PROT_READ);
+	struct vma_iterator vmi;
 
 	start = untagged_addr(start);
 
@@ -524,11 +525,11 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 	if ((pkey != -1) && !mm_pkey_is_allocated(current->mm, pkey))
 		goto out;
 
-	vma = find_vma(current->mm, start);
+	vma_iter_init(&vmi, current->mm, start);
+	vma = vma_find(&vmi, end - 1);
 	error = -ENOMEM;
 	if (!vma)
 		goto out;
-	prev = vma->vm_prev;
 	if (unlikely(grows & PROT_GROWSDOWN)) {
 		if (vma->vm_start >= end)
 			goto out;
@@ -546,13 +547,23 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 				goto out;
 		}
 	}
+
+	prev = vma_prev(&vmi);
 	if (start > vma->vm_start)
 		prev = vma;
 
-	for (nstart = start ; ; ) {
+	vma_iter_set(&vmi, vma->vm_start);
+	nstart = start;
+	tmp = vma->vm_start;
+	for_each_vma_range(vmi, vma, end) {
 		unsigned long mask_off_old_flags;
 		unsigned long newflags;
 		int new_vma_pkey;
+
+		if (vma->vm_start != tmp) {
+			error = -ENOMEM;
+			break;
+		}
 
 		/* Here we know that vma->vm_start <= nstart < vma->vm_end. */
 
@@ -593,21 +604,22 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 			tmp = end;
 		error = mprotect_fixup(vma, &prev, nstart, tmp, newflags);
 		if (error)
-			goto out;
+			break;
 		nstart = tmp;
 
 		if (nstart < prev->vm_end)
 			nstart = prev->vm_end;
+		tmp = nstart;
 		if (nstart >= end)
-			goto out;
+			break;
 
-		vma = find_vma(current->mm, nstart);
-		if (!vma || vma->vm_start != nstart) {
-			error = -ENOMEM;
-			goto out;
-		}
+		/* mprotect_fixup() may split/merge VMAs and mutate mm_mt. */
+		vma_iter_set(&vmi, nstart);
 		prot = reqprot;
 	}
+
+	if (!error && tmp < end)
+		error = -ENOMEM;
 out:
 	up_write(&current->mm->mmap_sem);
 	return error;
