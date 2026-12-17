@@ -250,7 +250,7 @@ struct maple_tree {
 
 #define mtree_lock(mt)		spin_lock((&(mt)->ma_lock))
 /* UNUSED: post-6.1 helper with no callers in 5.4 kernel tree */
-#define mtree_lock_nested(mas, subclass) \
+#define mtree_lock_nested(mt, subclass) \
 		spin_lock_nested((&(mt)->ma_lock), subclass)
 #define mtree_unlock(mt)	spin_unlock((&(mt)->ma_lock))
 
