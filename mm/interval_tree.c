@@ -24,6 +24,24 @@ INTERVAL_TREE_DEFINE(struct vm_area_struct, shared.rb,
 		     unsigned long, shared.rb_subtree_last,
 		     vma_start_pgoff, vma_last_pgoff,, vma_interval_tree)
 
+void vma_interval_tree_pre_update(struct vm_area_struct *vma,
+				  struct rb_root_cached *root,
+				  bool pgoff_unchanged)
+{
+	if (!pgoff_unchanged)
+		vma_interval_tree_remove(vma, root);
+}
+
+void vma_interval_tree_post_update(struct vm_area_struct *vma,
+				   struct rb_root_cached *root,
+				   bool pgoff_unchanged)
+{
+	if (pgoff_unchanged)
+		vma_interval_tree_augment.propagate(&vma->shared.rb, NULL);
+	else
+		vma_interval_tree_insert(vma, root);
+}
+
 /* Insert node immediately after prev in the interval tree */
 void vma_interval_tree_insert_after(struct vm_area_struct *node,
 				    struct vm_area_struct *prev,
@@ -86,6 +104,40 @@ void anon_vma_interval_tree_remove(struct anon_vma_chain *node,
 				   struct rb_root_cached *root)
 {
 	__anon_vma_interval_tree_remove(node, root);
+}
+
+static void anon_vma_interval_tree_update_inplace(struct anon_vma_chain *avc)
+{
+#ifdef CONFIG_DEBUG_VM_RB
+	avc->cached_vma_last = avc_last_pgoff(avc);
+#endif
+	__anon_vma_interval_tree_augment.propagate(&avc->rb, NULL);
+}
+
+void anon_vma_interval_tree_pre_update_vma(struct vm_area_struct *vma,
+					   bool pgoff_unchanged)
+{
+	struct anon_vma_chain *avc;
+
+	if (pgoff_unchanged)
+		return;
+
+	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
+		anon_vma_interval_tree_remove(avc, &avc->anon_vma->rb_root);
+}
+
+void anon_vma_interval_tree_post_update_vma(struct vm_area_struct *vma,
+					    bool pgoff_unchanged)
+{
+	struct anon_vma_chain *avc;
+
+	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma) {
+		if (pgoff_unchanged)
+			anon_vma_interval_tree_update_inplace(avc);
+		else
+			anon_vma_interval_tree_insert(avc,
+						      &avc->anon_vma->rb_root);
+	}
 }
 
 struct anon_vma_chain *

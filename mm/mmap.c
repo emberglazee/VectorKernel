@@ -392,24 +392,6 @@ static void validate_mm(struct mm_struct *mm)
 #define validate_mm(mm) do { } while (0)
 #endif
 
-static inline void
-anon_vma_interval_tree_pre_update_vma(struct vm_area_struct *vma)
-{
-	struct anon_vma_chain *avc;
-
-	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
-		anon_vma_interval_tree_remove(avc, &avc->anon_vma->rb_root);
-}
-
-static inline void
-anon_vma_interval_tree_post_update_vma(struct vm_area_struct *vma)
-{
-	struct anon_vma_chain *avc;
-
-	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
-		anon_vma_interval_tree_insert(avc, &avc->anon_vma->rb_root);
-}
-
 /*
  * __vma_next() - Get the next VMA.
  * @mm: The mm_struct.
@@ -633,17 +615,22 @@ static inline void vma_prepare(struct vma_prepare *vp)
 
 	if (vp->anon_vma) {
 		anon_vma_lock_write(vp->anon_vma);
-		anon_vma_interval_tree_pre_update_vma(vp->vma);
+		anon_vma_interval_tree_pre_update_vma(vp->vma,
+						      vp->pgoff_unchanged);
+		/* The adjacent VMA's start is moved, so its page offset changes. */
 		if (vp->adj_next)
-			anon_vma_interval_tree_pre_update_vma(vp->adj_next);
+			anon_vma_interval_tree_pre_update_vma(vp->adj_next,
+							      false);
 	}
 
 	if (vp->file) {
 		flush_dcache_mmap_lock(vp->mapping);
-		vma_interval_tree_remove(vp->vma, &vp->mapping->i_mmap);
+		vma_interval_tree_pre_update(vp->vma, &vp->mapping->i_mmap,
+					     vp->pgoff_unchanged);
 		if (vp->adj_next)
-			vma_interval_tree_remove(vp->adj_next,
-						 &vp->mapping->i_mmap);
+			vma_interval_tree_pre_update(vp->adj_next,
+						     &vp->mapping->i_mmap,
+						     false);
 	}
 }
 
@@ -659,9 +646,11 @@ static inline void vma_complete(struct vma_prepare *vp,
 {
 	if (vp->file) {
 		if (vp->adj_next)
-			vma_interval_tree_insert(vp->adj_next,
-						 &vp->mapping->i_mmap);
-		vma_interval_tree_insert(vp->vma, &vp->mapping->i_mmap);
+			vma_interval_tree_post_update(vp->adj_next,
+						      &vp->mapping->i_mmap,
+						      false);
+		vma_interval_tree_post_update(vp->vma, &vp->mapping->i_mmap,
+					      vp->pgoff_unchanged);
 		flush_dcache_mmap_unlock(vp->mapping);
 	}
 
@@ -697,9 +686,11 @@ static inline void vma_complete(struct vma_prepare *vp,
 		mm->highest_vm_end = vm_end_gap(vp->vma);
 
 	if (vp->anon_vma) {
-		anon_vma_interval_tree_post_update_vma(vp->vma);
+		anon_vma_interval_tree_post_update_vma(vp->vma,
+						       vp->pgoff_unchanged);
 		if (vp->adj_next)
-			anon_vma_interval_tree_post_update_vma(vp->adj_next);
+			anon_vma_interval_tree_post_update_vma(vp->adj_next,
+							       false);
 		anon_vma_unlock_write(vp->anon_vma);
 	}
 
@@ -812,6 +803,7 @@ int vma_expand(struct vma_iterator *vmi, struct vm_area_struct *vma,
 	}
 
 	init_multi_vma_prep(&vp, vma, NULL, remove_next ? next : NULL, NULL);
+	vp.pgoff_unchanged = (vma->vm_pgoff == pgoff);
 	/* Not merging but overwriting any part of next is not handled. */
 	VM_WARN_ON(next && !vp.remove &&
 		   next != vma && end > next->vm_start);
@@ -867,6 +859,7 @@ int vma_shrink(struct vma_iterator *vmi, struct vm_area_struct *vma,
 		return -ENOMEM;
 
 	init_vma_prep(&vp, vma);
+	vp.pgoff_unchanged = (vma->vm_pgoff == pgoff);
 	vma_prepare(&vp);
 	vma_adjust_trans_huge(vma, start, end, 0);
 
@@ -1171,6 +1164,7 @@ static struct vm_area_struct *__vma_merge(struct vma_iterator *vmi, struct mm_st
 
 	init_multi_vma_prep(&vp, vma, adjust, remove, remove2);
 	vp.skip_vma_uprobe = skip_vma_uprobe;
+	vp.pgoff_unchanged = (vma->vm_pgoff == vma_pgoff);
 	VM_WARN_ON(vp.anon_vma && adjust && adjust->anon_vma &&
 		   vp.anon_vma != adjust->anon_vma);
 
@@ -2400,11 +2394,11 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 				if (vma->vm_flags & VM_LOCKED)
 					mm->locked_vm += grow;
 				vm_stat_account(mm, vma->vm_flags, grow);
-				anon_vma_interval_tree_pre_update_vma(vma);
+				anon_vma_interval_tree_pre_update_vma(vma, true);
 				vma->vm_end = address;
 				/* Overwrite old entry in mtree. */
 				vma_mas_store(vma, &mas);
-				anon_vma_interval_tree_post_update_vma(vma);
+				anon_vma_interval_tree_post_update_vma(vma, true);
 				if (!vma->vm_next)
 					mm->highest_vm_end = vm_end_gap(vma);
 				spin_unlock(&mm->page_table_lock);
@@ -2493,12 +2487,12 @@ int expand_downwards(struct vm_area_struct *vma,
 				if (vma->vm_flags & VM_LOCKED)
 					mm->locked_vm += grow;
 				vm_stat_account(mm, vma->vm_flags, grow);
-				anon_vma_interval_tree_pre_update_vma(vma);
+				anon_vma_interval_tree_pre_update_vma(vma, false);
 				WRITE_ONCE(vma->vm_start, address);
 				WRITE_ONCE(vma->vm_pgoff, vma->vm_pgoff - grow);
 				/* Overwrite old entry in mtree. */
 				vma_mas_store(vma, &mas);
-				anon_vma_interval_tree_post_update_vma(vma);
+				anon_vma_interval_tree_post_update_vma(vma, false);
 				spin_unlock(&mm->page_table_lock);
 
 				perf_event_mmap(vma);
@@ -2732,6 +2726,7 @@ int __split_vma(struct vma_iterator *vmi, struct vm_area_struct *vma,
 
 	init_vma_prep(&vp, vma);
 	vp.insert = new;
+	vp.pgoff_unchanged = !new_below;
 	vma_prepare(&vp);
 	vma_adjust_trans_huge(vma, vma->vm_start, addr, 0);
 

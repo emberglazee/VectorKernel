@@ -2464,6 +2464,12 @@ void vma_interval_tree_insert_after(struct vm_area_struct *node,
 				    struct rb_root_cached *root);
 void vma_interval_tree_remove(struct vm_area_struct *node,
 			      struct rb_root_cached *root);
+void vma_interval_tree_pre_update(struct vm_area_struct *vma,
+				  struct rb_root_cached *root,
+				  bool pgoff_unchanged);
+void vma_interval_tree_post_update(struct vm_area_struct *vma,
+				   struct rb_root_cached *root,
+				   bool pgoff_unchanged);
 struct vm_area_struct *vma_interval_tree_iter_first(struct rb_root_cached *root,
 				unsigned long start, unsigned long last);
 struct vm_area_struct *vma_interval_tree_iter_next(struct vm_area_struct *node,
@@ -2477,6 +2483,10 @@ void anon_vma_interval_tree_insert(struct anon_vma_chain *node,
 				   struct rb_root_cached *root);
 void anon_vma_interval_tree_remove(struct anon_vma_chain *node,
 				   struct rb_root_cached *root);
+void anon_vma_interval_tree_pre_update_vma(struct vm_area_struct *vma,
+					   bool pgoff_unchanged);
+void anon_vma_interval_tree_post_update_vma(struct vm_area_struct *vma,
+					    bool pgoff_unchanged);
 struct anon_vma_chain *
 anon_vma_interval_tree_iter_first(struct rb_root_cached *root,
 				  unsigned long start, unsigned long last);

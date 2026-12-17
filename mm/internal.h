@@ -707,6 +707,7 @@ struct vma_prepare {
 	struct vm_area_struct *remove2;
 
 	bool skip_vma_uprobe :1;
+	bool pgoff_unchanged :1;
 };
 #endif /* CONFIG_MMU */
 #endif	/* __MM_INTERNAL_H */
