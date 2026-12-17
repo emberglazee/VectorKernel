@@ -24,6 +24,7 @@
 #include <linux/perf_event.h>
 #include <linux/preempt.h>
 #include <linux/hugetlb.h>
+#include <linux/userfaultfd_k.h>
 
 #ifdef CONFIG_TLB_CONF_HANDLER
 #include <linux/qcom_scm.h>
@@ -503,6 +504,39 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 
 	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, addr);
 
+	if (IS_ENABLED(CONFIG_PER_VMA_LOCK) && (mm_flags & FAULT_FLAG_USER)) {
+		struct vm_area_struct *vma = lock_vma_under_rcu(mm, addr);
+
+		if (vma) {
+			if (unlikely(userfaultfd_armed(vma) ||
+				     !vma_is_anonymous(vma) ||
+				     !vma->anon_vma ||
+				     is_vm_hugetlb_page(vma))) {
+				vma_end_read(vma);
+				goto lock_mmap;
+			}
+			if (unlikely(!(vma->vm_flags & vm_flags))) {
+				vma_end_read(vma);
+				fault = VM_FAULT_BADACCESS;
+				goto done;
+			}
+			fault = handle_mm_fault(vma, addr & PAGE_MASK,
+						mm_flags | FAULT_FLAG_RETRY_NOWAIT);
+			vma_end_read(vma);
+
+			if (!(fault & VM_FAULT_RETRY)) {
+				major |= fault & VM_FAULT_MAJOR;
+				if (fault_signal_pending(fault, regs)) {
+					if (!user_mode(regs))
+						goto no_context;
+					return 0;
+				}
+				goto done;
+			}
+		}
+	}
+
+lock_mmap:
 	/*
 	 * As per x86, we may deadlock here. However, since the kernel only
 	 * validly references user space from well defined areas of the code,
@@ -545,6 +579,7 @@ retry:
 	}
 	up_read(&mm->mmap_sem);
 
+done:
 	/*
 	 * Handle the "normal" (no error) case first.
 	 */
