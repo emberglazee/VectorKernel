@@ -658,6 +658,17 @@ avg_vruntime_sub(struct cfs_rq *cfs_rq, struct sched_entity *se)
 static inline void
 update_zero_vruntime(struct cfs_rq *cfs_rq, s64 delta)
 {
+#ifdef CONFIG_SCHED_DEBUG
+	if (unlikely(delta > (1LL << 42) || delta < -(1LL << 42))) {
+		static bool warned;
+
+		if (!warned) {
+			warned = true;
+			printk_deferred("sched/eevdf: zero_vruntime delta overflow risk: %lld\n",
+					(long long)delta);
+		}
+	}
+#endif
 	/*
 	 * v' = v + d ==> avg_vruntime' = avg_vruntime - d*avg_load
 	 */
