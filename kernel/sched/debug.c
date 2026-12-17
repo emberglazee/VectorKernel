@@ -501,7 +501,7 @@ static void print_rq(struct seq_file *m, struct rq *rq, int rq_cpu)
 
 void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 {
-	s64 MIN_vruntime = -1, zero_vruntime, max_vruntime = -1,
+	s64 MIN_vruntime = -1, zero_vruntime, avg_vruntime_val, max_vruntime = -1,
 		spread, rq0_zero_vruntime, spread0;
 	s64 left_deadline = -1;
 	struct rq *rq = cpu_rq(cpu);
@@ -528,6 +528,7 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 	if (last)
 		max_vruntime = last->vruntime;
 	zero_vruntime = cfs_rq->zero_vruntime;
+	avg_vruntime_val = avg_vruntime(cfs_rq);
 	rq0_zero_vruntime = cpu_rq(0)->cfs.zero_vruntime;
 	raw_spin_unlock_irqrestore(&rq->lock, flags);
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "left_deadline",
@@ -537,7 +538,7 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "zero_vruntime",
 			SPLIT_NS(zero_vruntime));
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "avg_vruntime",
-			SPLIT_NS(avg_vruntime(cfs_rq)));
+			SPLIT_NS(avg_vruntime_val));
 	SEQ_printf(m, "  .%-30s: %llu\n", "avg_load",
 			cfs_rq->avg_load);
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "max_vruntime",
