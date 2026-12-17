@@ -6728,7 +6728,6 @@ set_new_tree:
  * the attributes of the two trees are different or the new tree is not an empty
  * tree.
  */
-/* UNUSED: post-6.1 tree duplication helper with no callers in 5.4 kernel tree */
 int __mt_dup(struct maple_tree *mt, struct maple_tree *new, gfp_t gfp)
 {
 	int ret = 0;

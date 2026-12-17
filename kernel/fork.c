@@ -485,7 +485,6 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	struct vm_area_struct *mpnt, *tmp, *prev, **pprev;
 	int retval;
 	unsigned long charge = 0;
-	MA_STATE(old_mas, &oldmm->mm_mt, 0, 0);
 	MA_STATE(mas, &mm->mm_mt, 0, 0);
 	LIST_HEAD(uf);
 
@@ -517,17 +516,19 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	if (retval)
 		goto out;
 
-	mt_clear_in_rcu(&mm->mm_mt);
-	retval = mas_expected_entries(&mas, oldmm->map_count);
+	retval = __mt_dup(&oldmm->mm_mt, &mm->mm_mt, GFP_KERNEL);
 	if (retval)
-		goto loop_out;
+		goto out;
 
 	prev = NULL;
-	mas_for_each(&old_mas, mpnt, ULONG_MAX) {
+	mas_for_each(&mas, mpnt, ULONG_MAX) {
 		struct file *file;
 
 		if (mpnt->vm_flags & VM_DONTCOPY) {
 			vm_stat_account(mm, mpnt->vm_flags, -vma_pages(mpnt));
+			retval = mas_store_gfp(&mas, NULL, GFP_KERNEL);
+			if (retval)
+				goto loop_out;
 			continue;
 		}
 		charge = 0;
@@ -626,8 +627,8 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	retval = arch_dup_mmap(oldmm, mm);
 loop_out:
 	mas_destroy(&mas);
-	mas_destroy(&old_mas);
-	mt_set_in_rcu(&mm->mm_mt);
+	if (retval)
+		__mt_destroy(&mm->mm_mt);
 out:
 	up_write(&mm->mmap_sem);
 	flush_tlb_mm(oldmm);
