@@ -580,6 +580,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	mas_for_each(&mas, mpnt, ULONG_MAX) {
 		struct file *file;
 
+		vma_start_write(mpnt);
 		if (mpnt->vm_flags & VM_DONTCOPY) {
 			vm_stat_account(mm, mpnt->vm_flags, -vma_pages(mpnt));
 			retval = mas_store_gfp(&mas, NULL, GFP_KERNEL);
@@ -686,9 +687,9 @@ loop_out:
 	if (retval)
 		__mt_destroy(&mm->mm_mt);
 out:
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	flush_tlb_mm(oldmm);
-	up_write(&oldmm->mmap_sem);
+	mmap_write_unlock(oldmm);
 	dup_userfaultfd_complete(&uf);
 	uprobe_end_dup_mmap();
 	return retval;
@@ -721,7 +722,7 @@ static int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
 {
 	lockdep_assert_held_write(&oldmm->mmap_sem);
 	RCU_INIT_POINTER(mm->exe_file, get_mm_exe_file(oldmm));
-	up_write(&oldmm->mmap_sem);
+	mmap_write_unlock(oldmm);
 	uprobe_end_dup_mmap();
 	return 0;
 }
@@ -1457,7 +1458,7 @@ static struct mm_struct *dup_mm(struct task_struct *tsk,
 	memcpy(mm, oldmm, sizeof(*mm));
 
 	if (!mm_init(mm, tsk, mm->user_ns)) {
-		up_write(&oldmm->mmap_sem);
+		mmap_write_unlock(oldmm);
 		goto fail_uprobe;
 	}
 

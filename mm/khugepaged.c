@@ -512,7 +512,7 @@ void __khugepaged_exit(struct mm_struct *mm)
 		 * under the mmap_sem.
 		 */
 		down_write(&mm->mmap_sem);
-		up_write(&mm->mmap_sem);
+		mmap_write_unlock(mm);
 	}
 }
 
@@ -1119,7 +1119,7 @@ static void collapse_huge_page(struct mm_struct *mm,
 	khugepaged_pages_collapsed++;
 	result = SCAN_SUCCEED;
 out_up_write:
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 out_nolock:
 	trace_mm_collapse_huge_page(mm, isolated, result);
 	return;
@@ -1446,7 +1446,7 @@ static int khugepaged_collapse_pte_mapped_thps(struct mm_slot *mm_slot)
 
 out:
 	mm_slot->nr_pte_mapped_thp = 0;
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	return 0;
 }
 
@@ -1507,7 +1507,7 @@ static void retract_page_tables(struct address_space *mapping, pgoff_t pgoff)
 				 * mmap_sem in read mode.
 				 */
 				if (vma->anon_vma) {
-					up_write(&mm->mmap_sem);
+					mmap_write_unlock(mm);
 					continue;
 				}
 				mmu_notifier_range_init(&range,
@@ -1522,7 +1522,7 @@ static void retract_page_tables(struct address_space *mapping, pgoff_t pgoff)
 				pte_free(mm, pmd_pgtable(_pmd));
 				mmu_notifier_invalidate_range_end(&range);
 			}
-			up_write(&mm->mmap_sem);
+			mmap_write_unlock(mm);
 		} else {
 			/* Try again later */
 			khugepaged_add_pte_mapped_thp(mm, addr);

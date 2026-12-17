@@ -336,7 +336,7 @@ int mmu_notifier_register(struct mmu_notifier *mn, struct mm_struct *mm)
 
 	down_write(&mm->mmap_sem);
 	ret = __mmu_notifier_register(mn, mm);
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mmu_notifier_register);
