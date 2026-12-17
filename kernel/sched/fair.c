@@ -975,6 +975,12 @@ found:
 	if (!best || (curr && entity_before(curr, best)))
 		best = curr;
 
+	if (unlikely(!best && cfs_rq->nr_running > 0)) {
+		WARN_ON_ONCE(1);
+		pr_err_once("EEVDF scheduling fail, picking leftmost\n");
+		best = __pick_first_entity(cfs_rq);
+	}
+
 	return best;
 }
 
