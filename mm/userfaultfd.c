@@ -784,6 +784,32 @@ static int validate_move_areas(struct userfaultfd_ctx *ctx,
 	return 0;
 }
 
+static pmd_t *move_find_pmd(struct mm_struct *mm, unsigned long address)
+{
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+
+	pgd = pgd_offset(mm, address);
+	if (!pgd_present(*pgd))
+		return NULL;
+
+	p4d = p4d_offset(pgd, address);
+	if (!p4d_present(*p4d))
+		return NULL;
+
+	pud = pud_offset(p4d, address);
+	if (!pud_present(*pud))
+		return NULL;
+
+	pmd = pmd_offset(pud, address);
+	if (!pmd_present(*pmd))
+		return NULL;
+
+	return pmd;
+}
+
 ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 		   unsigned long dst_start, unsigned long src_start,
 		   unsigned long len, __u64 mode, atomic_t *mmap_changing)
@@ -852,7 +878,7 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 			break;
 		}
 
-		src_pmd = mm_find_pmd(mm, src_addr);
+		src_pmd = move_find_pmd(mm, src_addr);
 		if (!src_pmd || pmd_none(*src_pmd)) {
 			if (mode & UFFDIO_MOVE_MODE_ALLOW_SRC_HOLES) {
 				moved += PAGE_SIZE;

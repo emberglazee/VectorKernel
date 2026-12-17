@@ -702,12 +702,11 @@ out:
 static inline unsigned long
 copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		pte_t *dst_pte, pte_t *src_pte, struct vm_area_struct *vma,
-		unsigned long addr, int *rss, struct page **prealloc,
-		struct mem_cgroup **memcg, int *need_prealloc)
+		unsigned long addr, int *rss)
 {
 	unsigned long vm_flags = vma->vm_flags;
 	pte_t pte = *src_pte;
-	struct page *page;
+	struct page *page = NULL;
 
 	/* pte contains position in swap or file, so copy. */
 	if (unlikely(!pte_present(pte))) {
@@ -804,34 +803,22 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 
 	page = vm_normal_page(vma, addr, pte);
 	if (page) {
-		if (is_cow_mapping(vm_flags) && PageAnon(page) &&
-		    page_try_share_anon_rmap(page)) {
-			struct page *new_page = *prealloc;
-
-			if (!new_page) {
-				*need_prealloc = 1;
-				return 0;
-			}
-			*prealloc = NULL;
-			copy_user_highpage(new_page, page, addr, vma);
-			__SetPageUptodate(new_page);
-			pte = mk_pte(new_page, vma->vm_page_prot);
-			pte = pte_sw_mkyoung(pte);
-			if (vm_flags & VM_WRITE)
-				pte = pte_mkwrite(pte_mkdirty(pte));
-			page_add_new_anon_rmap(new_page, vma, addr, false);
-			mem_cgroup_commit_charge(new_page, *memcg, false, false);
-			*memcg = NULL;
-			lru_cache_add_active_or_unevictable(new_page, vma);
-			rss[MM_ANONPAGES]++;
-			goto out_set_pte;
-		}
+		/*
+		 * Fork-specific sharing: the parent and child will map
+		 * the anonymous page read-only, so it must no longer be
+		 * marked exclusive. There is no reliable way to detect
+		 * GUP pins from page_count alone here (transient LRU
+		 * pagevec references look identical), so always clear it.
+		 */
+		if (PageAnon(page))
+			ClearPageAnonExclusive(page);
 		get_page(page);
 		page_dup_rmap(page, false);
 		rss[mm_counter(page)]++;
 	} else if (pte_devmap(pte)) {
 		page = pte_page(pte);
 	}
+	VM_BUG_ON(page && PageAnon(page) && PageAnonExclusive(page));
 
 out_set_pte:
 	set_pte_at(dst_mm, addr, dst_pte, pte);
@@ -848,22 +835,13 @@ static int copy_pte_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 	int progress = 0;
 	int rss[NR_MM_COUNTERS];
 	swp_entry_t entry = (swp_entry_t){0};
-	struct page *prealloc = NULL;
-	struct mem_cgroup *memcg = NULL;
-	int need_prealloc;
 
 again:
-	need_prealloc = 0;
 	init_rss_vec(rss);
 
 	dst_pte = pte_alloc_map_lock(dst_mm, dst_pmd, addr, &dst_ptl);
-	if (!dst_pte) {
-		if (prealloc) {
-			mem_cgroup_cancel_charge(prealloc, memcg, false);
-			put_page(prealloc);
-		}
+	if (!dst_pte)
 		return -ENOMEM;
-	}
 	src_pte = pte_offset_map(src_pmd, addr);
 	src_ptl = pte_lockptr(src_mm, src_pmd);
 	spin_lock_nested(src_ptl, SINGLE_DEPTH_NESTING);
@@ -887,9 +865,8 @@ again:
 			continue;
 		}
 		entry.val = copy_one_pte(dst_mm, src_mm, dst_pte, src_pte,
-					 vma, addr, rss, &prealloc, &memcg,
-					 &need_prealloc);
-		if (entry.val || need_prealloc)
+					 vma, addr, rss);
+		if (entry.val)
 			break;
 		progress += 8;
 	} while (dst_pte++, src_pte++, addr += PAGE_SIZE, addr != end);
@@ -902,32 +879,12 @@ again:
 	cond_resched();
 
 	if (entry.val) {
-		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0) {
-			if (prealloc) {
-				mem_cgroup_cancel_charge(prealloc, memcg, false);
-				put_page(prealloc);
-			}
+		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0)
 			return -ENOMEM;
-		}
-		progress = 0;
-	}
-	if (need_prealloc && !prealloc) {
-		prealloc = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma, addr);
-		if (!prealloc)
-			return -ENOMEM;
-		if (mem_cgroup_try_charge_delay(prealloc, dst_mm, GFP_KERNEL,
-						&memcg, false)) {
-			put_page(prealloc);
-			return -ENOMEM;
-		}
 		progress = 0;
 	}
 	if (addr != end)
 		goto again;
-	if (prealloc) {
-		mem_cgroup_cancel_charge(prealloc, memcg, false);
-		put_page(prealloc);
-	}
 	return 0;
 }
 
