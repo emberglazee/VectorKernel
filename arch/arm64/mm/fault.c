@@ -516,16 +516,11 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			count_vm_vma_lock_event(VMA_LOCK_ABORT);
 			goto lock_mmap;
 		}
-		if (vma_is_anonymous(vma)) {
-			if (unlikely(!vma->anon_vma)) {
-				vma_end_read(vma);
-				count_vm_vma_lock_event(VMA_LOCK_ABORT);
-				goto lock_mmap;
-			}
-		} else if (unlikely((mm_flags & FAULT_FLAG_WRITE) ||
-				    (vma->vm_flags & (VM_PFNMAP | VM_IO)) ||
-				    !vma->vm_file || !vma->vm_ops ||
-				    !vma->vm_ops->map_pages)) {
+		if (!vma_is_anonymous(vma) &&
+		    unlikely((mm_flags & FAULT_FLAG_WRITE) ||
+			     (vma->vm_flags & (VM_PFNMAP | VM_IO)) ||
+			     !vma->vm_file || !vma->vm_ops ||
+			     !vma->vm_ops->map_pages)) {
 			vma_end_read(vma);
 			count_vm_vma_lock_event(VMA_LOCK_ABORT);
 			goto lock_mmap;
