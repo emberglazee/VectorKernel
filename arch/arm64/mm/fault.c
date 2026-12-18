@@ -517,7 +517,8 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			goto lock_mmap;
 		}
 		if (!vma_is_anonymous(vma) &&
-		    unlikely((mm_flags & FAULT_FLAG_WRITE) ||
+		    unlikely(((mm_flags & FAULT_FLAG_WRITE) &&
+			      (vma->vm_flags & VM_SHARED)) ||
 			     (vma->vm_flags & (VM_PFNMAP | VM_IO)) ||
 			     !vma->vm_file || !vma->vm_ops ||
 			     !vma->vm_ops->map_pages)) {
