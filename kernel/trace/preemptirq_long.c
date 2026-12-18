@@ -155,11 +155,15 @@ static int preemptirq_long_init(void)
 		return -EPERM;
 	}
 
+#ifdef CONFIG_TRACE_IRQFLAGS
 	register_trace_irq_disable(note_irq_disable, NULL);
 	register_trace_irq_enable(test_irq_disable_long, NULL);
+#endif
 
+#ifdef CONFIG_TRACE_PREEMPT_TOGGLE
 	register_trace_preempt_disable(note_preempt_disable, NULL);
 	register_trace_preempt_enable(test_preempt_disable_long, NULL);
+#endif
 
 	register_trace_sched_switch(note_context_switch, NULL);
 	return 0;
