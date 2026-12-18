@@ -2429,6 +2429,7 @@ static vm_fault_t fault_dirty_shared_page(struct vm_fault *vmf)
 	if ((dirtied || page_mkwrite) && mapping) {
 		struct file *fpin;
 
+		WARN_ON_ONCE(vmf->flags & FAULT_FLAG_VMA_LOCK);
 		fpin = maybe_unlock_mmap_for_io(vmf, NULL);
 		balance_dirty_pages_ratelimited(mapping);
 		if (fpin) {
@@ -2965,6 +2966,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		goto out;
 
 	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+		release_fault_lock(vmf);
 		ret = VM_FAULT_RETRY;
 		goto out;
 	}
@@ -3193,8 +3195,10 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
 	if (likely(READ_ONCE(vma->anon_vma)))
 		return 0;
 	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
-		if (!mmap_read_trylock(vma->vm_mm))
+		if (!mmap_read_trylock(vma->vm_mm)) {
+			release_fault_lock(vmf);
 			return VM_FAULT_RETRY;
+		}
 	}
 	if (__anon_vma_prepare(vma))
 		ret = VM_FAULT_OOM;
@@ -3777,8 +3781,10 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 	 * Under per-VMA lock, do not fall back to ->fault() which may sleep
 	 * on disk I/O or page locks; retry under mmap_sem instead.
 	 */
-	if (vmf->flags & FAULT_FLAG_VMA_LOCK)
+	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+		release_fault_lock(vmf);
 		return VM_FAULT_RETRY;
+	}
 
 	ret = __do_fault(vmf);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))

@@ -503,6 +503,7 @@ extern void __lock_page(struct page *page);
 extern int __lock_page_killable(struct page *page);
 extern int __lock_page_or_retry(struct page *page, struct mm_struct *mm,
 				unsigned int flags);
+extern int __vmf_lock_page_or_retry(struct page *page, struct vm_fault *vmf);
 extern void unlock_page(struct page *page);
 
 /*
@@ -549,6 +550,13 @@ static inline int lock_page_or_retry(struct page *page, struct mm_struct *mm,
 {
 	might_sleep();
 	return trylock_page(page) || __lock_page_or_retry(page, mm, flags);
+}
+
+static inline int vmf_lock_page_or_retry(struct page *page,
+					 struct vm_fault *vmf)
+{
+	might_sleep();
+	return trylock_page(page) || __vmf_lock_page_or_retry(page, vmf);
 }
 
 /*

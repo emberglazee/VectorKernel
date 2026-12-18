@@ -1597,6 +1597,39 @@ int __lock_page_or_retry(struct page *page, struct mm_struct *mm,
 	}
 }
 
+int __vmf_lock_page_or_retry(struct page *page, struct vm_fault *vmf)
+{
+	unsigned int flags = vmf->flags;
+
+	if (fault_flag_allow_retry_first(flags)) {
+		/*
+		 * CAUTION! In this case, fault lock is not released
+		 * even though return 0.
+		 */
+		if (flags & FAULT_FLAG_RETRY_NOWAIT)
+			return 0;
+
+		release_fault_lock(vmf);
+		if (flags & FAULT_FLAG_KILLABLE)
+			wait_on_page_locked_killable(page);
+		else
+			wait_on_page_locked(page);
+		return 0;
+	} else {
+		if (flags & FAULT_FLAG_KILLABLE) {
+			int ret;
+
+			ret = __lock_page_killable(page);
+			if (ret) {
+				release_fault_lock(vmf);
+				return 0;
+			}
+		} else
+			__lock_page(page);
+		return 1;
+	}
+}
+
 /**
  * page_cache_next_miss() - Find the next gap in the page cache.
  * @mapping: Mapping.
@@ -2527,7 +2560,7 @@ static int lock_page_maybe_drop_mmap(struct vm_fault *vmf, struct page *page,
 			 * mmap_sem here and return 0 if we don't have a fpin.
 			 */
 			if (*fpin == NULL)
-				up_read(&vmf->vma->vm_mm->mmap_sem);
+				release_fault_lock(vmf);
 			return 0;
 		}
 	} else
@@ -2664,8 +2697,10 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
 		 */
 		fpin = do_async_mmap_readahead(vmf, page);
 	} else if (!page) {
-		if (vmf->flags & FAULT_FLAG_VMA_LOCK)
+		if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+			release_fault_lock(vmf);
 			return VM_FAULT_RETRY;
+		}
 		/* No page in the page cache at all */
 		count_vm_event(PGMAJFAULT);
 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
@@ -2700,6 +2735,7 @@ retry_find:
 	if (unlikely(!PageUptodate(page))) {
 		if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
 			unlock_page(page);
+			release_fault_lock(vmf);
 			goto out_retry;
 		}
 		goto page_not_uptodate;

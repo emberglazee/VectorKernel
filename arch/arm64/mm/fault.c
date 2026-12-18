@@ -532,11 +532,10 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			goto done;
 		}
 		fault = handle_mm_fault(vma, addr & PAGE_MASK,
-					mm_flags | FAULT_FLAG_RETRY_NOWAIT |
-					FAULT_FLAG_VMA_LOCK);
-		vma_end_read(vma);
+					mm_flags | FAULT_FLAG_VMA_LOCK);
 
 		if (!(fault & VM_FAULT_RETRY)) {
+			vma_end_read(vma);
 			count_vm_vma_lock_event(VMA_LOCK_SUCCESS);
 			major |= fault & VM_FAULT_MAJOR;
 			if (fault_signal_pending(fault, regs)) {
@@ -546,6 +545,7 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			}
 			goto done;
 		}
+		lockdep_assert_none_held_once();
 		count_vm_vma_lock_event(VMA_LOCK_RETRY);
 	}
 
