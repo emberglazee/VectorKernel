@@ -511,10 +511,21 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			count_vm_vma_lock_event(VMA_LOCK_MISS);
 			goto lock_mmap;
 		}
-		if (unlikely(userfaultfd_armed(vma) ||
-			     !vma_is_anonymous(vma) ||
-			     !vma->anon_vma ||
-			     is_vm_hugetlb_page(vma))) {
+		if (unlikely(userfaultfd_armed(vma) || is_vm_hugetlb_page(vma))) {
+			vma_end_read(vma);
+			count_vm_vma_lock_event(VMA_LOCK_ABORT);
+			goto lock_mmap;
+		}
+		if (vma_is_anonymous(vma)) {
+			if (unlikely(!vma->anon_vma)) {
+				vma_end_read(vma);
+				count_vm_vma_lock_event(VMA_LOCK_ABORT);
+				goto lock_mmap;
+			}
+		} else if (unlikely((mm_flags & FAULT_FLAG_WRITE) ||
+				    (vma->vm_flags & (VM_PFNMAP | VM_IO)) ||
+				    !vma->vm_file || !vma->vm_ops ||
+				    !vma->vm_ops->map_pages)) {
 			vma_end_read(vma);
 			count_vm_vma_lock_event(VMA_LOCK_ABORT);
 			goto lock_mmap;
@@ -526,7 +537,8 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			goto done;
 		}
 		fault = handle_mm_fault(vma, addr & PAGE_MASK,
-					mm_flags | FAULT_FLAG_RETRY_NOWAIT);
+					mm_flags | FAULT_FLAG_RETRY_NOWAIT |
+					FAULT_FLAG_VMA_LOCK);
 		vma_end_read(vma);
 
 		if (!(fault & VM_FAULT_RETRY)) {

@@ -2960,6 +2960,11 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	if (!pte_unmap_same(vma->vm_mm, vmf->pmd, vmf->pte, vmf->orig_pte))
 		goto out;
 
+	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+		ret = VM_FAULT_RETRY;
+		goto out;
+	}
+
 	exclusive_pte = pte_swp_exclusive(vmf->orig_pte);
 	entry = pte_to_swp_entry(vmf->orig_pte);
 	if (unlikely(non_swap_entry(entry))) {
@@ -3731,6 +3736,13 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 				return ret;
 		}
 	}
+
+	/*
+	 * Under per-VMA lock, do not fall back to ->fault() which may sleep
+	 * on disk I/O or page locks; retry under mmap_sem instead.
+	 */
+	if (vmf->flags & FAULT_FLAG_VMA_LOCK)
+		return VM_FAULT_RETRY;
 
 	ret = __do_fault(vmf);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
