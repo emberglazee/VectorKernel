@@ -1568,6 +1568,8 @@ EXPORT_SYMBOL_GPL(__lock_page_killable);
 int __lock_page_or_retry(struct page *page, struct mm_struct *mm,
 			 unsigned int flags)
 {
+	VM_WARN_ON_ONCE(flags & FAULT_FLAG_VMA_LOCK);
+
 	if (fault_flag_allow_retry_first(flags)) {
 		/*
 		 * CAUTION! In this case, mmap_sem is not released
@@ -2697,10 +2699,6 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
 		 */
 		fpin = do_async_mmap_readahead(vmf, page);
 	} else if (!page) {
-		if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
-			release_fault_lock(vmf);
-			return VM_FAULT_RETRY;
-		}
 		/* No page in the page cache at all */
 		count_vm_event(PGMAJFAULT);
 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
@@ -2732,14 +2730,8 @@ retry_find:
 	 * We have a locked page in the page cache, now we need to check
 	 * that it's up-to-date. If not, it is going to be due to an error.
 	 */
-	if (unlikely(!PageUptodate(page))) {
-		if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
-			unlock_page(page);
-			release_fault_lock(vmf);
-			goto out_retry;
-		}
+	if (unlikely(!PageUptodate(page)))
 		goto page_not_uptodate;
-	}
 
 	/*
 	 * We've made it this far and we had to drop our mmap_sem, now is the

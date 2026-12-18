@@ -3777,15 +3777,6 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 		}
 	}
 
-	/*
-	 * Under per-VMA lock, do not fall back to ->fault() which may sleep
-	 * on disk I/O or page locks; retry under mmap_sem instead.
-	 */
-	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
-		release_fault_lock(vmf);
-		return VM_FAULT_RETRY;
-	}
-
 	ret = __do_fault(vmf);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
 		return ret;
