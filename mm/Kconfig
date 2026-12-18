@@ -823,5 +823,13 @@ config PER_VMA_LOCK
 	help
 	  Allow per-vma locking during page faults.
 
+config PER_VMA_LOCK_STATS
+	bool "Per-vma lock statistics"
+	depends on PER_VMA_LOCK && VM_EVENT_COUNTERS
+	default n
+	help
+	  This option enables accounting of per-vma lock statistics in
+	  /proc/vmstat.
+
 source "mm/damon/Kconfig"
 endmenu
