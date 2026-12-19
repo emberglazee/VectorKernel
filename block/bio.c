@@ -876,7 +876,7 @@ static inline void bio_release_page(struct bio *bio, struct page *page)
 {
 	if (bio_flagged(bio, BIO_PAGE_PINNED))
 		unpin_user_page(page);
-	else if (!bio_flagged(bio, BIO_NO_PAGE_REF) || is_zero_page(page))
+	else if (!bio_flagged(bio, BIO_NO_PAGE_REF))
 		put_page(page);
 }
 

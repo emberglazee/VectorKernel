@@ -164,25 +164,21 @@ static inline unsigned dio_pages_present(struct dio_submit *sdio)
 }
 
 /*
- * Take an extra pin (or, for the zero page fallback with an unpinned
- * kernel iterator, an extra ref) on a page held in the dio.
- * dio_unpin_page() drops it again.
+ * Take an extra pin on a page held in the dio when the iterator is
+ * user-backed (dio->is_pinned). For kernel (bvec/kvec) iterators the
+ * pages are borrowed and no reference may be taken or dropped.
+ * dio_unpin_page() drops the pin again.
  */
 static void dio_pin_page(struct dio *dio, struct page *page)
 {
-	if (dio->is_pinned) {
+	if (dio->is_pinned)
 		(void)try_grab_page(page, FOLL_PIN);
-	} else if (is_zero_page(page)) {
-		get_page(page);
-	}
 }
 
 static void dio_unpin_page(struct dio *dio, struct page *page)
 {
 	if (dio->is_pinned)
 		unpin_user_page(page);
-	else if (is_zero_page(page))
-		put_page(page);
 }
 
 /*
