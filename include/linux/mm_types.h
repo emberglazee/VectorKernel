@@ -18,6 +18,7 @@
 #include <linux/workqueue.h>
 #include <linux/nodemask.h>
 #include <linux/mmdebug.h>
+#include <linux/seqlock.h>
 #include <linux/android_kabi.h>
 #include <linux/android_vendor.h>
 
@@ -491,6 +492,13 @@ struct mm_struct {
 		unsigned long exec_vm;	   /* VM_EXEC & ~VM_WRITE & ~VM_STACK */
 		unsigned long stack_vm;	   /* VM_STACK */
 		unsigned long def_flags;
+
+		/**
+		 * @write_protect_seq: Locked when any thread is write
+		 * protecting pages mapped by this mm to enforce a later COW,
+		 * for instance during page table copying for fork().
+		 */
+		seqcount_t write_protect_seq;
 
 		spinlock_t arg_lock; /* protect the below fields */
 		unsigned long start_code, end_code, start_data, end_data;

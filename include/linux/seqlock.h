@@ -187,6 +187,50 @@ static inline unsigned raw_seqcount_begin(const seqcount_t *s)
 }
 
 /**
+ * raw_seqcount_try_begin() - begin a seqcount_t read critical section
+ *                            w/o lockdep and w/o counter stabilization
+ * @s: pointer to seqcount_t
+ * @seq: count to be passed to read_seqcount_retry()
+ *
+ * Similar to raw_seqcount_begin(), except it enables eliding the critical
+ * section entirely if a writer is active, instead of doing the speculation
+ * knowing it will fail.
+ *
+ * Useful when counter stabilization is more or less equivalent to taking
+ * the lock and there is a slowpath that does that.
+ *
+ * If true is returned, @seq will be set to the (even) sequence count read.
+ *
+ * Return: true when a read critical section is started.
+ */
+static inline bool raw_seqcount_try_begin(const seqcount_t *s,
+					  unsigned int *seq)
+{
+	*seq = raw_read_seqcount(s);
+	return !(*seq & 1);
+}
+
+/**
+ * seqcount_try_begin() - begin a seqcount_t read critical section
+ *                        w/o counter stabilization
+ * @s: pointer to seqcount_t
+ * @seq: count to be passed to read_seqcount_retry()
+ *
+ * Similar to raw_seqcount_try_begin(), but with lockdep checking.
+ *
+ * Return: true when a read critical section is started.
+ */
+static inline bool seqcount_try_begin(const seqcount_t *s,
+				      unsigned int *seq)
+{
+	bool ret = raw_seqcount_try_begin(s, seq);
+
+	if (ret)
+		seqcount_lockdep_reader_access(s);
+	return ret;
+}
+
+/**
  * __read_seqcount_retry - end a seq-read critical section (without barrier)
  * @s: pointer to seqcount_t
  * @start: count, from read_seqcount_begin

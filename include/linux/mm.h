@@ -1007,6 +1007,8 @@ static inline bool page_maybe_dma_pinned(struct page *page)
 static inline bool page_needs_cow_for_dma(struct vm_area_struct *vma,
 					  struct page *page)
 {
+	VM_BUG_ON(!(raw_read_seqcount(&vma->vm_mm->write_protect_seq) & 1));
+
 	if (!test_bit(MMF_HAS_PINNED, &vma->vm_mm->flags))
 		return false;
 	return page_maybe_dma_pinned(page);
