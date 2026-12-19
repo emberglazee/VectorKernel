@@ -238,7 +238,11 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 			pte = pte_mksoft_dirty(pte);
 
 		/*
-		 * Recheck VMA as permissions can change since migration started
+		 * Recheck VMA as permissions can change since migration started.
+		 *
+		 * Exclusivity is carried in the pte_swp_exclusive() bit of
+		 * the migration entry (set from the pre-clear snapshot in
+		 * try_to_unmap_one()); writable entries also imply it.
 		 */
 		anon_exclusive = pte_swp_exclusive(*pvmw.pte);
 		entry = pte_to_swp_entry(*pvmw.pte);

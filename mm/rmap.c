@@ -1390,10 +1390,6 @@ void page_remove_rmap(struct page *page, bool compound)
  * page_try_share_anon_rmap - try marking an exclusive anonymous page possibly
  *			      shared to prepare for KSM or temporary unmapping
  * @page: the exclusive anonymous page to try marking possibly shared
- * @extra_refs: retained for 5.4 callers (e.g. the migration isolation
- *		reference); with FOLL_PIN bias accounting a pin is detected via
- *		page_maybe_dma_pinned(), so ordinary extra references no longer
- *		need accounting here.
  *
  * The caller needs to hold the PT lock and has to have the page table entry
  * cleared/invalidated.
@@ -1408,10 +1404,9 @@ void page_remove_rmap(struct page *page, bool compound)
  * Returns 0 if marking the page possibly shared succeeded (or it was already
  * shared). Returns -EBUSY otherwise.
  */
-int page_try_share_anon_rmap(struct page *page, int extra_refs)
+int page_try_share_anon_rmap(struct page *page)
 {
 	VM_BUG_ON_PAGE(!PageAnon(page), page);
-	VM_BUG_ON_PAGE(extra_refs < 0, page);
 
 	if (!PageAnonExclusive(page))
 		return 0;
@@ -1614,6 +1609,11 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 		    is_zone_device_page(page)) {
 			swp_entry_t entry;
 			pte_t swp_pte;
+			bool device_anon_exclusive;
+
+			/* Snapshot before clearing the PTE. */
+			device_anon_exclusive = PageAnon(page) &&
+						PageAnonExclusive(page);
 
 			pteval = ptep_get_and_clear(mm, pvmw.address, pvmw.pte);
 
@@ -1621,12 +1621,14 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			 * Store the pfn of the page in a special migration
 			 * pte. do_swap_page() will wait until the migration
 			 * pte is removed and then restart fault handling.
+			 * Device-private pages cannot be pinned via GUP, so
+			 * no page_try_share_anon_rmap() check is needed here.
 			 */
 			entry = make_migration_entry(page, 0);
 			swp_pte = swp_entry_to_pte(entry);
 			if (pte_soft_dirty(pteval))
 				swp_pte = pte_swp_mksoft_dirty(swp_pte);
-			if (PageAnon(page) && PageAnonExclusive(page))
+			if (device_anon_exclusive)
 				swp_pte = pte_swp_mkexclusive(swp_pte);
 			set_pte_at(mm, pvmw.address, pvmw.pte, swp_pte);
 			/*
@@ -1724,12 +1726,15 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			 * The PTE has been cleared and the page is about to be
 			 * temporarily unmapped: make sure it is not pinned before
 			 * marking it shared. Migration holds one reference from
-			 * isolating the page from the LRU.
+			 * isolating the page from the LRU, which the FOLL_PIN
+			 * bias in page_try_share_anon_rmap() ignores.
 			 *
 			 * See page_try_share_anon_rmap(): clear PTE first.
 			 */
+			VM_BUG_ON_PAGE(pte_write(pteval) && PageAnon(page) &&
+				       !anon_exclusive, subpage);
 			if (anon_exclusive &&
-			    page_try_share_anon_rmap(subpage, 1)) {
+			    page_try_share_anon_rmap(subpage)) {
 				struct page *head = compound_head(subpage);
 
 				pr_warn_ratelimited("try_to_unmap_one: anon page busy during migration (count=%d mapcount=%d)\n",
@@ -1745,6 +1750,13 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			 * Store the pfn of the page in a special migration
 			 * pte. do_swap_page() will wait until the migration
 			 * pte is removed and then restart fault handling.
+			 *
+			 * Exclusivity of a read-only entry is preserved via
+			 * the pte_swp_exclusive() bit below (5.4 has no
+			 * separate readable-exclusive migration entry type;
+			 * remove_migration_pte() restores RMAP_EXCLUSIVE
+			 * from this bit, and fork clears it in the parent).
+			 * Writable entries imply exclusivity as before.
 			 */
 			entry = make_migration_entry(subpage,
 					pte_write(pteval));
@@ -1797,10 +1809,17 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 
 				/*
 				 * The only page refs must be one from isolation
-				 * plus the rmap(s) (dropped by discard:).
+				 * plus the rmap(s) (dropped by discard:). A
+				 * DMA-pinned exclusive page must never be
+				 * silently discarded: the refcount check
+				 * already catches a pin (bias refs), and the
+				 * explicit pin check keeps that guarantee
+				 * obvious.
 				 */
 				if (ref_count == 1 + map_count &&
-				    !PageDirty(page)) {
+				    !PageDirty(page) &&
+				    !(anon_exclusive &&
+				      page_maybe_dma_pinned(subpage))) {
 					/* Invalidate as we cleared the pte */
 					mmu_notifier_invalidate_range(mm,
 						address, address + PAGE_SIZE);
@@ -1826,11 +1845,24 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 				break;
 			}
 			if (arch_unmap_one(mm, vma, address, pteval) < 0) {
+				/* Roll back the duplicated swap entry. */
+				swap_free(entry);
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);
 				break;
 			}
+
+			/* See page_try_share_anon_rmap(): clear PTE first. */
+			if (anon_exclusive &&
+			    page_try_share_anon_rmap(subpage)) {
+				swap_free(entry);
+				set_pte_at(mm, address, pvmw.pte, pteval);
+				ret = false;
+				page_vma_mapped_walk_done(&pvmw);
+				break;
+			}
+
 			if (list_empty(&mm->mmlist)) {
 				spin_lock(&mmlist_lock);
 				if (list_empty(&mm->mmlist))
@@ -1842,7 +1874,8 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			swp_pte = swp_entry_to_pte(entry);
 			if (pte_soft_dirty(pteval))
 				swp_pte = pte_swp_mksoft_dirty(swp_pte);
-			if (PageAnonExclusive(subpage))
+			/* Encode exclusivity from the pre-clear snapshot. */
+			if (anon_exclusive)
 				swp_pte = pte_swp_mkexclusive(swp_pte);
 			set_pte_at(mm, address, pvmw.pte, swp_pte);
 			/* Invalidate as we cleared the pte */
