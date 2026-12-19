@@ -985,6 +985,24 @@ static inline bool page_maybe_dma_pinned(struct page *page)
 		GUP_PIN_COUNTING_BIAS;
 }
 
+/**
+ * page_needs_cow_for_dma() - report if a page needs COW for DMA pinning
+ * @vma: the vma mapping the page
+ * @page: the page to check
+ *
+ * This should most likely only be called during fork() to see whether we
+ * should break the cow immediately for an anon page on the src mm.
+ *
+ * The caller has to hold the PT lock and the vma->vm_mm->write_protect_seq.
+ */
+static inline bool page_needs_cow_for_dma(struct vm_area_struct *vma,
+					  struct page *page)
+{
+	if (!test_bit(MMF_HAS_PINNED, &vma->vm_mm->flags))
+		return false;
+	return page_maybe_dma_pinned(page);
+}
+
 /*
  * Drop a ref, return true if the refcount fell to zero (the page has no users)
  */

@@ -1094,7 +1094,7 @@ static void __page_check_anon_rmap(struct page *page,
 	 * be set up correctly at this point.
 	 *
 	 * We have exclusion against page_add_anon_rmap because the caller
-	 * always holds the page locked, except if called from page_dup_rmap,
+	 * always holds the page locked, except if called from __page_dup_rmap,
 	 * in which case the page is already known to be setup.
 	 *
 	 * We have exclusion against page_add_new_anon_rmap because those pages
@@ -1327,6 +1327,9 @@ static void page_remove_anon_compound_rmap(struct page *page)
 	if (!PageSwapCache(page) && !page_mapped(page)) {
 		for (i = 0; i < HPAGE_PMD_NR; i++)
 			ClearPageAnonExclusive(page + i);
+		/* Paired with the smp_rmb() in gup_must_unshare(). */
+		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+			smp_mb__after_atomic();
 	}
 }
 
@@ -1362,8 +1365,12 @@ void page_remove_rmap(struct page *page, bool compound)
 	if (PageTransCompound(page))
 		deferred_split_huge_page(compound_head(page));
 
-	if (PageAnon(page) && !PageSwapCache(page) && !page_mapped(page))
+	if (PageAnon(page) && !PageSwapCache(page) && !page_mapped(page)) {
 		ClearPageAnonExclusive(page);
+		/* Paired with the smp_rmb() in gup_must_unshare(). */
+		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+			smp_mb__after_atomic();
+	}
 
 	/*
 	 * It would be tidy to reset the PageAnon mapping here,
@@ -1380,38 +1387,95 @@ void page_remove_rmap(struct page *page, bool compound)
  * @arg: enum ttu_flags will be passed to this argument
  */
 /**
- * page_try_share_anon_rmap - try to share an exclusive anonymous page
- * @page:	the anonymous page to share
+ * page_try_share_anon_rmap - try marking an exclusive anonymous page possibly
+ *			      shared to prepare for KSM or temporary unmapping
+ * @page: the exclusive anonymous page to try marking possibly shared
+ * @extra_refs: retained for 5.4 callers (e.g. the migration isolation
+ *		reference); with FOLL_PIN bias accounting a pin is detected via
+ *		page_maybe_dma_pinned(), so ordinary extra references no longer
+ *		need accounting here.
  *
- * Returns 0 if the page is now shareable (or was already shared), or -EBUSY
- * if the page has elevated references (e.g. GUP pin) and must not be shared.
+ * The caller needs to hold the PT lock and has to have the page table entry
+ * cleared/invalidated.
+ *
+ * This is similar to page_try_dup_anon_rmap(), however, not used during fork()
+ * to duplicate a mapping, but instead to prepare for KSM or temporarily
+ * unmapping a page (swap, migration) via page_remove_rmap().
+ *
+ * Marking the page shared can only fail if the page may be pinned; device
+ * private pages cannot get pinned and consequently this function cannot fail.
+ *
+ * Returns 0 if marking the page possibly shared succeeded (or it was already
+ * shared). Returns -EBUSY otherwise.
  */
 int page_try_share_anon_rmap(struct page *page, int extra_refs)
 {
-	struct page *head = compound_head(page);
-
-	VM_BUG_ON_PAGE(!PageAnon(head), head);
-	VM_BUG_ON_PAGE(extra_refs < 0, head);
+	VM_BUG_ON_PAGE(!PageAnon(page), page);
+	VM_BUG_ON_PAGE(extra_refs < 0, page);
 
 	if (!PageAnonExclusive(page))
 		return 0;
 
-	/*
-	 * Without FOLL_PIN in 5.4, any GUP pin elevates page_count() above
-	 * total_mapcount() plus swapcache references. The caller may hold
-	 * references that are not GUP pins (for example the isolation reference
-	 * while unmapping for migration); account for them in extra_refs.
-	 * Order against concurrent fast-GUP before checking refcount.
-	 */
-	smp_mb();
-	if (unlikely(page_count(head) >
-		     total_mapcount(head) +
-		     (PageSwapCache(head) ? compound_nr(head) : 0) +
-		     extra_refs))
-		return -EBUSY;
+	/* device private pages cannot get pinned via GUP. */
+	if (unlikely(is_device_private_page(page))) {
+		ClearPageAnonExclusive(page);
+		return 0;
+	}
 
+	/*
+	 * We have to make sure that when we clear PageAnonExclusive, that
+	 * the page is not pinned and that concurrent GUP-fast won't succeed in
+	 * concurrently pinning the page.
+	 *
+	 * Conceptually, PageAnonExclusive clearing consists of:
+	 * (A1) Clear PTE
+	 * (A2) Check if the page is pinned; back off if so.
+	 * (A3) Clear PageAnonExclusive
+	 * (A4) Restore PTE (optional, but certainly not writable)
+	 *
+	 * When clearing PageAnonExclusive, we cannot possibly map the page
+	 * writable again, because anon pages that may be shared must never
+	 * be writable. So in any case, if the PTE was writable it cannot
+	 * be writable anymore afterwards and there would be a PTE change. Only
+	 * if the PTE wasn't writable, there might not be a PTE change.
+	 *
+	 * Conceptually, GUP-fast pinning of an anon page consists of:
+	 * (B1) Read the PTE
+	 * (B2) FOLL_WRITE: check if the PTE is not writable; back off if so.
+	 * (B3) Pin the mapped page
+	 * (B4) Check if the PTE changed by re-reading it; back off if so.
+	 * (B5) If the original PTE is not writable, check if
+	 *	PageAnonExclusive is not set; back off if so.
+	 *
+	 * If the PTE was writable, we only have to make sure that GUP-fast
+	 * observes a PTE change and properly backs off.
+	 *
+	 * If the PTE was not writable, we have to make sure that GUP-fast either
+	 * detects a (temporary) PTE change or that PageAnonExclusive is cleared
+	 * and properly backs off.
+	 *
+	 * Consequently, when clearing PageAnonExclusive(), we have to make
+	 * sure that (A1), (A2)/(A3) and (A4) happen in the right memory
+	 * order. In GUP-fast pinning code, we have to make sure that (B3),(B4)
+	 * and (B5) happen in the right memory order.
+	 *
+	 * We assume that there might not be a memory barrier after
+	 * clearing/invalidating the PTE (A1) and before restoring the PTE (A4),
+	 * so we use explicit ones here.
+	 */
+
+	/* Paired with the memory barrier in try_grab_page(). */
+	if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+		smp_mb();
+
+	if (unlikely(page_maybe_dma_pinned(page)))
+		return -EBUSY;
 	ClearPageAnonExclusive(page);
-	/* Order against PageAnonExclusive readers in COW/unshare paths. */
+
+	/*
+	 * This is conceptually a smp_wmb() paired with the smp_rmb() in
+	 * gup_must_unshare().
+	 */
 	if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
 		smp_mb__after_atomic();
 	return 0;
@@ -1661,6 +1725,8 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			 * temporarily unmapped: make sure it is not pinned before
 			 * marking it shared. Migration holds one reference from
 			 * isolating the page from the LRU.
+			 *
+			 * See page_try_share_anon_rmap(): clear PTE first.
 			 */
 			if (anon_exclusive &&
 			    page_try_share_anon_rmap(subpage, 1)) {

@@ -262,7 +262,7 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 				if (anon_exclusive)
 					SetPageAnonExclusive(new);
 			} else
-				page_dup_rmap(new, true);
+				page_dup_file_rmap(new, true);
 		} else
 #endif
 		{

@@ -1090,8 +1090,13 @@ static int write_protect_page(struct vm_area_struct *vma, struct page *page,
 			set_pte_at(mm, pvmw.address, pvmw.pte, entry);
 			goto out_unlock;
 		}
-		if (PageAnon(page))
+		/* See page_try_share_anon_rmap(): clear PTE first. */
+		if (PageAnon(page)) {
 			ClearPageAnonExclusive(page);
+			/* Paired with the smp_rmb() in gup_must_unshare(). */
+			if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+				smp_mb__after_atomic();
+		}
 		if (pte_dirty(entry))
 			set_page_dirty(page);
 

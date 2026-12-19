@@ -765,7 +765,8 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 			 */
 			get_page(page);
 			rss[mm_counter(page)]++;
-			page_dup_rmap(page, false);
+			/* Cannot fail as these pages cannot get pinned. */
+			BUG_ON(page_try_dup_anon_rmap(page, false, vma));
 
 			/*
 			 * We do not preserve soft-dirty information, because so
@@ -813,7 +814,7 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		if (PageAnon(page))
 			ClearPageAnonExclusive(page);
 		get_page(page);
-		page_dup_rmap(page, false);
+		__page_dup_rmap(page, false);
 		rss[mm_counter(page)]++;
 	} else if (pte_devmap(pte)) {
 		page = pte_page(pte);

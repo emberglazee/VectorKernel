@@ -1051,16 +1051,23 @@ int copy_huge_pmd(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 
 	src_page = pmd_page(pmd);
 	VM_BUG_ON_PAGE(!PageHead(src_page), src_page);
-	if (is_cow_mapping(vma->vm_flags) && PageAnon(src_page) &&
-	    page_try_share_anon_rmap(src_page, 0)) {
-		spin_unlock(src_ptl);
-		spin_unlock(dst_ptl);
-		pte_free(dst_mm, pgtable);
-		split_huge_pmd(vma, src_pmd, addr);
-		return -EAGAIN;
-	}
+
 	get_page(src_page);
-	page_dup_rmap(src_page, true);
+	if (PageAnon(src_page) && is_cow_mapping(vma->vm_flags)) {
+		if (page_try_dup_anon_rmap(src_page, true, vma)) {
+			/* Page maybe pinned: split and retry on PTEs. */
+			put_page(src_page);
+			spin_unlock(src_ptl);
+			spin_unlock(dst_ptl);
+			pte_free(dst_mm, pgtable);
+			split_huge_pmd(vma, src_pmd, addr);
+			return -EAGAIN;
+		}
+	} else if (PageAnon(src_page)) {
+		__page_dup_rmap(src_page, true);
+	} else {
+		page_dup_file_rmap(src_page, true);
+	}
 	add_mm_counter(dst_mm, MM_ANONPAGES, HPAGE_PMD_NR);
 	mm_inc_nr_ptes(dst_mm);
 	pgtable_trans_huge_deposit(dst_mm, dst_pmd, pgtable);
