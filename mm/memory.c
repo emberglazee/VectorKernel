@@ -694,15 +694,102 @@ out:
 #endif
 
 /*
+ * Copy a present and normal page for the child during fork(), because it
+ * may be pinned in the parent and the child thus needs its own copy
+ * rather than a reference to the same page. The parent mapping is left
+ * untouched (in particular, it is not write-protected).
+ *
+ * The page to copy into must have been preallocated outside the page
+ * table locks (see page_copy_prealloc()); if there is none yet, return
+ * -EAGAIN so the caller can allocate one and retry this PTE.
+ *
+ * Returns 0 on success (the child PTE has been installed), -EAGAIN if a
+ * preallocated page is required.
+ */
+static inline int
+copy_present_page(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+		pte_t *dst_pte, pte_t *src_pte, struct vm_area_struct *vma,
+		unsigned long addr, int *rss, struct page **prealloc,
+		struct page *page)
+{
+	struct page *new_page;
+	struct mem_cgroup *memcg;
+	pte_t pte;
+
+	new_page = *prealloc;
+	if (!new_page)
+		return -EAGAIN;
+
+	/* We have a preallocated page, take it over and copy the page. */
+	*prealloc = NULL;
+	copy_user_highpage(new_page, page, addr, vma);
+	__SetPageUptodate(new_page);
+	page_add_new_anon_rmap(new_page, vma, addr, false);
+	memcg = (struct mem_cgroup *)page_private(new_page);
+	set_page_private(new_page, 0);
+	mem_cgroup_commit_charge(new_page, memcg, false, false);
+	lru_cache_add_active_or_unevictable(new_page, vma);
+	rss[mm_counter(new_page)]++;
+
+	/* All done, just insert the new page copy in the child */
+	pte = mk_pte(new_page, vma->vm_page_prot);
+	pte = maybe_mkwrite(pte_mkdirty(pte), vma);
+	if (pte_soft_dirty(*src_pte))
+		pte = pte_mksoft_dirty(pte);
+	set_pte_at(dst_mm, addr, dst_pte, pte);
+	return 0;
+}
+
+/*
+ * Preallocate a page for copy_present_page(), outside the page table
+ * locks. The page is charged to @dst_mm (it will be mapped into the
+ * child); the memcg returned by the delayed charge is stashed in
+ * page_private() until the page is consumed or freed.
+ */
+static inline struct page *
+page_copy_prealloc(struct mm_struct *dst_mm, struct vm_area_struct *vma,
+		   unsigned long addr)
+{
+	struct page *new_page;
+	struct mem_cgroup *memcg;
+
+	new_page = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma, addr);
+	if (!new_page)
+		return NULL;
+
+	if (mem_cgroup_try_charge_delay(new_page, dst_mm, GFP_KERNEL,
+					&memcg, false)) {
+		put_page(new_page);
+		return NULL;
+	}
+	set_page_private(new_page, (unsigned long)memcg);
+	return new_page;
+}
+
+static inline void page_copy_prealloc_free(struct page *page)
+{
+	struct mem_cgroup *memcg = (struct mem_cgroup *)page_private(page);
+
+	set_page_private(page, 0);
+	mem_cgroup_cancel_charge(page, memcg, false);
+	put_page(page);
+}
+
+/*
  * copy one vm_area from one task to the other. Assumes the page tables
  * already present in the new task to be cleared in the whole range
  * covered by this vma.
+ *
+ * Returns 0 on success, 1 if a swap entry needs a count continuation
+ * (*out_entry is set), or -EAGAIN if a present PTE needs a copy and a
+ * preallocated page is required first.
  */
 
-static inline unsigned long
+static inline int
 copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		pte_t *dst_pte, pte_t *src_pte, struct vm_area_struct *vma,
-		unsigned long addr, int *rss)
+		unsigned long addr, int *rss, struct page **prealloc,
+		swp_entry_t *out_entry)
 {
 	unsigned long vm_flags = vma->vm_flags;
 	pte_t pte = *src_pte;
@@ -713,8 +800,10 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		swp_entry_t entry = pte_to_swp_entry(pte);
 
 		if (likely(!non_swap_entry(entry))) {
-			if (swap_duplicate(entry) < 0)
-				return entry.val;
+			if (swap_duplicate(entry) < 0) {
+				*out_entry = entry;
+				return 1;
+			}
 
 			if (pte_swp_exclusive(pte)) {
 				pte = pte_swp_clear_exclusive(pte);
@@ -785,6 +874,42 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		goto out_set_pte;
 	}
 
+	page = vm_normal_page(vma, addr, pte);
+	if (page && PageAnon(page) && is_cow_mapping(vm_flags)) {
+		int ret;
+
+		/*
+		 * If this page may have been pinned by the parent process,
+		 * don't share it with the child: copy the page immediately
+		 * for the child (early COW), leaving the parent mapping
+		 * untouched, so the pinned page won't be randomly replaced
+		 * in the future on write faults. This requires the
+		 * src_mm->write_protect_seq write side, held by
+		 * copy_page_range().
+		 */
+		get_page(page);
+		ret = page_try_dup_anon_rmap(page, false, vma);
+		if (unlikely(ret)) {
+			put_page(page);
+			return copy_present_page(dst_mm, src_mm, dst_pte,
+						 src_pte, vma, addr, rss,
+						 prealloc, page);
+		}
+		rss[mm_counter(page)]++;
+	} else if (page) {
+		if (PageAnon(page))
+			ClearPageAnonExclusive(page);
+		get_page(page);
+		if (PageAnon(page))
+			__page_dup_rmap(page, false);
+		else
+			page_dup_file_rmap(page, false);
+		rss[mm_counter(page)]++;
+	} else if (pte_devmap(pte)) {
+		page = pte_page(pte);
+	}
+	VM_BUG_ON(page && PageAnon(page) && PageAnonExclusive(page));
+
 	/*
 	 * If it's a COW mapping, write protect it both
 	 * in the parent and the child
@@ -802,25 +927,6 @@ copy_one_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		pte = pte_mkclean(pte);
 	pte = pte_mkold(pte);
 
-	page = vm_normal_page(vma, addr, pte);
-	if (page) {
-		/*
-		 * Fork-specific sharing: the parent and child will map
-		 * the anonymous page read-only, so it must no longer be
-		 * marked exclusive. There is no reliable way to detect
-		 * GUP pins from page_count alone here (transient LRU
-		 * pagevec references look identical), so always clear it.
-		 */
-		if (PageAnon(page))
-			ClearPageAnonExclusive(page);
-		get_page(page);
-		__page_dup_rmap(page, false);
-		rss[mm_counter(page)]++;
-	} else if (pte_devmap(pte)) {
-		page = pte_page(pte);
-	}
-	VM_BUG_ON(page && PageAnon(page) && PageAnonExclusive(page));
-
 out_set_pte:
 	set_pte_at(dst_mm, addr, dst_pte, pte);
 	return 0;
@@ -834,15 +940,19 @@ static int copy_pte_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 	pte_t *src_pte, *dst_pte;
 	spinlock_t *src_ptl, *dst_ptl;
 	int progress = 0;
+	int ret = 0;
 	int rss[NR_MM_COUNTERS];
 	swp_entry_t entry = (swp_entry_t){0};
+	struct page *prealloc = NULL;
 
 again:
 	init_rss_vec(rss);
 
 	dst_pte = pte_alloc_map_lock(dst_mm, dst_pmd, addr, &dst_ptl);
-	if (!dst_pte)
-		return -ENOMEM;
+	if (!dst_pte) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	src_pte = pte_offset_map(src_pmd, addr);
 	src_ptl = pte_lockptr(src_mm, src_pmd);
 	spin_lock_nested(src_ptl, SINGLE_DEPTH_NESTING);
@@ -865,10 +975,20 @@ again:
 			progress++;
 			continue;
 		}
-		entry.val = copy_one_pte(dst_mm, src_mm, dst_pte, src_pte,
-					 vma, addr, rss);
-		if (entry.val)
+		/* copy_one_pte() will clear `*prealloc' if consumed */
+		ret = copy_one_pte(dst_mm, src_mm, dst_pte, src_pte,
+				   vma, addr, rss, &prealloc, &entry);
+		if (ret)
 			break;
+		if (unlikely(prealloc)) {
+			/*
+			 * The preallocated page must not be reused for the
+			 * next PTE, to strictly follow mempolicy (e.g.,
+			 * alloc_page_vma() depends on the address).
+			 */
+			page_copy_prealloc_free(prealloc);
+			prealloc = NULL;
+		}
 		progress += 8;
 	} while (dst_pte++, src_pte++, addr += PAGE_SIZE, addr != end);
 
@@ -880,13 +1000,32 @@ again:
 	cond_resched();
 
 	if (entry.val) {
-		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0)
-			return -ENOMEM;
+		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		entry.val = 0;
+		ret = 0;
+		progress = 0;
+	} else if (ret == -EAGAIN) {
+		/*
+		 * A present PTE needs a copy for the child: allocate the
+		 * page here, outside the page table locks, and retry.
+		 */
+		prealloc = page_copy_prealloc(dst_mm, vma, addr);
+		if (!prealloc) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		ret = 0;
 		progress = 0;
 	}
 	if (addr != end)
 		goto again;
-	return 0;
+out:
+	if (unlikely(prealloc))
+		page_copy_prealloc_free(prealloc);
+	return ret;
 }
 
 static inline int copy_pmd_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
@@ -1025,6 +1164,15 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_PAGE,
 					0, vma, src_mm, addr, end);
 		mmu_notifier_invalidate_range_start(&range);
+		/*
+		 * Disabling preemption is not needed for the write side, as
+		 * the read side doesn't spin, but goes to the mmap_lock.
+		 *
+		 * Use the raw variant of the seqcount_t write API to avoid
+		 * lockdep complaining about preemptibility.
+		 */
+		mmap_assert_write_locked(src_mm);
+		raw_write_seqcount_begin(&src_mm->write_protect_seq);
 	}
 
 	ret = 0;
@@ -1041,8 +1189,10 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		}
 	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
 
-	if (is_cow)
+	if (is_cow) {
+		raw_write_seqcount_end(&src_mm->write_protect_seq);
 		mmu_notifier_invalidate_range_end(&range);
+	}
 	return ret;
 }
 
