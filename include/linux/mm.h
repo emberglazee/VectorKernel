@@ -996,6 +996,15 @@ static inline bool page_maybe_dma_pinned(struct page *page)
 }
 
 /**
+ * is_zero_page - Query if a page is one of the permanent zero pages
+ * @page: the page to query
+ */
+static inline bool is_zero_page(const struct page *page)
+{
+	return is_zero_pfn(page_to_pfn(page));
+}
+
+/**
  * page_needs_cow_for_dma() - report if a page needs COW for DMA pinning
  * @vma: the vma mapping the page
  * @page: the page to check
