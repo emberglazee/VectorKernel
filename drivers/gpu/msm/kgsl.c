@@ -385,10 +385,10 @@ static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
 				set_page_dirty_lock(nth_page(page, j));
 
 			/*
-			 * Put the page reference taken using get_user_pages
-			 * during memdesc_sg_virt.
+			 * Drop the pin taken using pin_user_pages during
+			 * memdesc_sg_virt (after dirtying above).
 			 */
-			put_page(nth_page(page, j));
+			unpin_user_page(nth_page(page, j));
 		}
 	}
 
@@ -2490,7 +2490,7 @@ static int check_vma(unsigned long hostptr, u64 size)
 static int memdesc_sg_virt(struct kgsl_memdesc *memdesc, unsigned long useraddr)
 {
 	int ret = 0;
-	long npages = 0, i;
+	long npages = 0;
 	size_t sglen = (size_t) (memdesc->size / PAGE_SIZE);
 	struct page **pages = NULL;
 	int write = ((memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY) ? 0 :
@@ -2515,9 +2515,10 @@ static int memdesc_sg_virt(struct kgsl_memdesc *memdesc, unsigned long useraddr)
 		ret = -EFAULT;
 		goto out;
 	}
-
-	npages = get_user_pages(useraddr, sglen, write, pages, NULL);
 	up_read(&current->mm->mmap_sem);
+
+	npages = pin_user_pages(useraddr, sglen,
+				write | FOLL_LONGTERM, pages, NULL);
 
 	ret = (npages < 0) ? (int)npages : 0;
 	if (ret)
@@ -2541,8 +2542,8 @@ static int memdesc_sg_virt(struct kgsl_memdesc *memdesc, unsigned long useraddr)
 		sg_free_table(memdesc->sgt);
 out:
 	if (ret) {
-		for (i = 0; i < npages; i++)
-			put_page(pages[i]);
+		if (npages > 0)
+			unpin_user_pages(pages, npages);
 
 		kfree(memdesc->sgt);
 		memdesc->sgt = NULL;
