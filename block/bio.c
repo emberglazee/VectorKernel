@@ -1438,7 +1438,7 @@ struct bio *bio_map_user_iov(struct request_queue *q,
 	while (iov_iter_count(iter)) {
 		struct page **pages = NULL;
 		ssize_t bytes;
-		size_t offs, added = 0;
+		size_t offs;
 		int npages;
 
 		bytes = iov_iter_extract_pages(iter, &pages, LONG_MAX,
@@ -1470,12 +1470,17 @@ struct bio *bio_map_user_iov(struct request_queue *q,
 					break;
 				}
 
-				added += n;
 				bytes -= n;
 				offs = 0;
 			}
-			iov_iter_advance(iter, added);
 		}
+		/*
+		 * iov_iter_extract_pages() already advanced the iterator by the
+		 * full extraction: rewind the part we could not map into the bio
+		 * so the iterator matches what was actually consumed.
+		 */
+		if (bytes)
+			iov_iter_revert(iter, bytes);
 		/*
 		 * release the pages we didn't map into the bio, if any
 		 */
