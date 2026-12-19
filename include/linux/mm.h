@@ -2051,6 +2051,7 @@ extern int mprotect_fixup(struct vm_area_struct *vma,
  */
 int __get_user_pages_fast(unsigned long start, int nr_pages, int write,
 			  struct page **pages);
+bool __must_check try_grab_page(struct page *page, unsigned int flags);
 /*
  * per-process(per-mm_struct) statistics.
  */
