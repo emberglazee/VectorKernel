@@ -57,6 +57,7 @@
 #include <linux/rmap.h>
 #include <linux/rcupdate.h>
 #include <linux/export.h>
+#include <linux/printk.h>
 #include <linux/memcontrol.h>
 #include <linux/mmu_notifier.h>
 #include <linux/migrate.h>
@@ -1385,27 +1386,34 @@ void page_remove_rmap(struct page *page, bool compound)
  * Returns 0 if the page is now shareable (or was already shared), or -EBUSY
  * if the page has elevated references (e.g. GUP pin) and must not be shared.
  */
-int page_try_share_anon_rmap(struct page *page)
+int page_try_share_anon_rmap(struct page *page, int extra_refs)
 {
 	struct page *head = compound_head(page);
 
 	VM_BUG_ON_PAGE(!PageAnon(head), head);
+	VM_BUG_ON_PAGE(extra_refs < 0, head);
 
 	if (!PageAnonExclusive(page))
 		return 0;
 
 	/*
 	 * Without FOLL_PIN in 5.4, any GUP pin elevates page_count() above
-	 * total_mapcount() plus swapcache references. Order against concurrent
-	 * fast-GUP before checking refcount.
+	 * total_mapcount() plus swapcache references. The caller may hold
+	 * references that are not GUP pins (for example the isolation reference
+	 * while unmapping for migration); account for them in extra_refs.
+	 * Order against concurrent fast-GUP before checking refcount.
 	 */
 	smp_mb();
 	if (unlikely(page_count(head) >
 		     total_mapcount(head) +
-		     (PageSwapCache(head) ? compound_nr(head) : 0)))
+		     (PageSwapCache(head) ? compound_nr(head) : 0) +
+		     extra_refs))
 		return -EBUSY;
 
 	ClearPageAnonExclusive(page);
+	/* Order against PageAnonExclusive readers in COW/unshare paths. */
+	if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+		smp_mb__after_atomic();
 	return 0;
 }
 
@@ -1420,6 +1428,7 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 	};
 	pte_t pteval;
 	struct page *subpage;
+	bool anon_exclusive;
 	bool ret = true;
 	struct mmu_notifier_range range;
 	enum ttu_flags flags = (enum ttu_flags)arg;
@@ -1571,6 +1580,9 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			goto discard;
 		}
 
+		anon_exclusive = PageAnon(page) &&
+				 PageAnonExclusive(subpage);
+
 		if (!(flags & TTU_IGNORE_ACCESS)) {
 			if (ptep_clear_flush_young_notify(vma, address,
 						pvmw.pte)) {
@@ -1645,6 +1657,25 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			}
 
 			/*
+			 * The PTE has been cleared and the page is about to be
+			 * temporarily unmapped: make sure it is not pinned before
+			 * marking it shared. Migration holds one reference from
+			 * isolating the page from the LRU.
+			 */
+			if (anon_exclusive &&
+			    page_try_share_anon_rmap(subpage, 1)) {
+				struct page *head = compound_head(subpage);
+
+				pr_warn_ratelimited("try_to_unmap_one: anon page busy during migration (count=%d mapcount=%d)\n",
+						    page_count(head),
+						    total_mapcount(head));
+				set_pte_at(mm, address, pvmw.pte, pteval);
+				ret = false;
+				page_vma_mapped_walk_done(&pvmw);
+				break;
+			}
+
+			/*
 			 * Store the pfn of the page in a special migration
 			 * pte. do_swap_page() will wait until the migration
 			 * pte is removed and then restart fault handling.
@@ -1654,7 +1685,7 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			swp_pte = swp_entry_to_pte(entry);
 			if (pte_soft_dirty(pteval))
 				swp_pte = pte_swp_mksoft_dirty(swp_pte);
-			if (PageAnon(page) && PageAnonExclusive(subpage))
+			if (anon_exclusive)
 				swp_pte = pte_swp_mkexclusive(swp_pte);
 			set_pte_at(mm, address, pvmw.pte, swp_pte);
 			/*

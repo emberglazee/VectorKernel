@@ -612,6 +612,10 @@ static inline bool gup_must_unshare(struct vm_area_struct *vma,
 		return false;
 	if (!PageAnon(page))
 		return false;
+
+	/* Paired with the barrier in page_try_share_anon_rmap(). */
+	if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+		smp_rmb();
 	return !PageAnonExclusive(page);
 }
 

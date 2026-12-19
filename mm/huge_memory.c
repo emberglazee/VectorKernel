@@ -1051,7 +1051,7 @@ int copy_huge_pmd(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 	src_page = pmd_page(pmd);
 	VM_BUG_ON_PAGE(!PageHead(src_page), src_page);
 	if (is_cow_mapping(vma->vm_flags) && PageAnon(src_page) &&
-	    page_try_share_anon_rmap(src_page)) {
+	    page_try_share_anon_rmap(src_page, 0)) {
 		spin_unlock(src_ptl);
 		spin_unlock(dst_ptl);
 		pte_free(dst_mm, pgtable);
@@ -1360,6 +1360,9 @@ vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf, pmd_t orig_pmd)
 		}
 		put_page(page);
 	}
+	/* Pairs with the barrier in page_try_share_anon_rmap(). */
+	if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+		smp_rmb();
 	if (PageAnon(page) && PageAnonExclusive(page) &&
 	    reuse_swap_page(page, NULL)) {
 		pmd_t entry;

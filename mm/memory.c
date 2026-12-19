@@ -2808,10 +2808,15 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
 	if (PageAnon(vmf->page)) {
 		struct page *page = vmf->page;
 
+		/* Pairs with the barrier in page_try_share_anon_rmap(). */
+		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+			smp_rmb();
 		if (PageKsm(page) || !PageAnonExclusive(page))
 			goto copy;
 		if (!trylock_page(page))
 			goto copy;
+		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+			smp_rmb();
 		if (PageKsm(page) || !PageAnonExclusive(page)) {
 			unlock_page(page);
 			goto copy;

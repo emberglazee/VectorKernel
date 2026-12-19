@@ -943,6 +943,9 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 		}
 
 		page = vm_normal_page(src_vma, src_addr, orig_src_pte);
+		/* Pairs with the barrier in page_try_share_anon_rmap(). */
+		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+			smp_rmb();
 		if (!page || !PageAnon(page) || PageKsm(page) ||
 		    !PageAnonExclusive(page) || page_mapcount(page) != 1) {
 			err = -EBUSY;

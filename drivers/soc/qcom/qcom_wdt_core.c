@@ -31,6 +31,7 @@
 #include <linux/irq_cpustat.h>
 #include <linux/kallsyms.h>
 #include <linux/kdebug.h>
+#include <linux/nmi.h>
 
 #define MASK_SIZE        32
 #define COMPARE_RET      -1
@@ -54,6 +55,24 @@ static void qcom_wdt_dump_cpu_alive_mask(struct msm_watchdog_data *wdog_dd)
 				&wdog_dd->alive_mask));
 	dev_info(wdog_dd->dev, "cpu alive mask from last pet %s\n",
 				alive_mask_buf);
+}
+
+static void qcom_wdt_dump_unresponsive_cpus(struct msm_watchdog_data *wdog_dd)
+{
+	int cpu;
+	bool found = false;
+
+	for_each_online_cpu(cpu) {
+		if (!cpumask_test_cpu(cpu, &wdog_dd->alive_mask)) {
+			dev_err(wdog_dd->dev,
+				"cpu %d missing from watchdog alive mask (idle_pc_state=%d)\n",
+				cpu, wdog_dd->cpu_idle_pc_state[cpu]);
+			found = true;
+		}
+	}
+	if (!found)
+		dev_err(wdog_dd->dev,
+			"all online CPUs answered the last watchdog ping\n");
 }
 
 #ifdef CONFIG_QCOM_IRQ_STAT
@@ -830,13 +849,36 @@ static irqreturn_t qcom_wdt_bark_handler(int irq, void *dev_id)
 	nanosec_rem = do_div(wdog_dd->last_pet, 1000000000);
 	dev_info(wdog_dd->dev, "QCOM Apps Watchdog last pet at %lu.%06lu\n",
 			(unsigned long) wdog_dd->last_pet, nanosec_rem / 1000);
-	if (wdog_dd->do_ipi_ping)
+	if (wdog_dd->do_ipi_ping) {
 		qcom_wdt_dump_cpu_alive_mask(wdog_dd);
+		qcom_wdt_dump_unresponsive_cpus(wdog_dd);
+	}
 
 	if (wdog_dd->freeze_in_progress)
 		dev_info(wdog_dd->dev, "Suspend in progress\n");
 
-	qcom_wdt_trigger_bite();
+	/*
+	 * The panic notifier only reprograms the watchdog once panic() runs.
+	 * Reset the watchdog generously here so the hardware bite cannot fire
+	 * while trigger_all_cpu_backtrace() waits for remote CPUs (up to 10s).
+	 */
+	if (panic_timeout == 0)
+		wdog_dd->ops->disable_wdt(wdog_dd);
+	else
+		qcom_wdt_reset_on_oops(wdog_dd, panic_timeout + 10);
+
+	/*
+	 * We are in hard IRQ context. Collect the other CPUs' state before
+	 * panicking so the panic notifiers can reprogram the watchdog timers
+	 * and kmsg_dump(KMSG_DUMP_PANIC) stores the crash in ramoops. The
+	 * hardware bite remains as a fallback if panic() hangs.
+	 */
+	if (!trigger_all_cpu_backtrace())
+		dump_stack();
+	dev_err(wdog_dd->dev,
+		"QCOM Apps Watchdog bark: calling panic() on cpu %d\n",
+		smp_processor_id());
+	panic("QCOM Apps Watchdog bark on CPU%d\n", smp_processor_id());
 
 	return IRQ_HANDLED;
 }
