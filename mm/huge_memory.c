@@ -1219,6 +1219,7 @@ unlock:
 static vm_fault_t do_huge_pmd_wp_page_fallback(struct vm_fault *vmf,
 			pmd_t orig_pmd, struct page *page)
 {
+	const bool unshare = vmf->flags & FAULT_FLAG_UNSHARE;
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
 	struct mem_cgroup *memcg;
@@ -1290,7 +1291,8 @@ static vm_fault_t do_huge_pmd_wp_page_fallback(struct vm_fault *vmf,
 	for (i = 0; i < HPAGE_PMD_NR; i++, haddr += PAGE_SIZE) {
 		pte_t entry;
 		entry = mk_pte(pages[i], vma->vm_page_prot);
-		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
+		if (!unshare)
+			entry = maybe_mkwrite(pte_mkdirty(entry), vma);
 		memcg = (void *)page_private(pages[i]);
 		set_page_private(pages[i], 0);
 		page_add_new_anon_rmap(pages[i], vmf->vma, haddr, false);
@@ -1314,7 +1316,8 @@ static vm_fault_t do_huge_pmd_wp_page_fallback(struct vm_fault *vmf,
 	 */
 	mmu_notifier_invalidate_range_only_end(&range);
 
-	ret |= VM_FAULT_WRITE;
+	if (!unshare)
+		ret |= VM_FAULT_WRITE;
 	put_page(page);
 
 out:
@@ -1335,6 +1338,7 @@ out_free_pages:
 
 vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf, pmd_t orig_pmd)
 {
+	const bool unshare = vmf->flags & FAULT_FLAG_UNSHARE;
 	struct vm_area_struct *vma = vmf->vma;
 	struct page *page = NULL, *new_page;
 	struct mem_cgroup *memcg;
@@ -1375,6 +1379,11 @@ vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf, pmd_t orig_pmd)
 	if (PageAnon(page) && PageAnonExclusive(page) &&
 	    reuse_swap_page(page, NULL)) {
 		pmd_t entry;
+
+		if (unlikely(unshare)) {
+			unlock_page(page);
+			goto out_unlock;
+		}
 		entry = pmd_mkyoung(orig_pmd);
 		entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
 		if (pmdp_set_access_flags(vma, haddr, vmf->pmd, entry,  1))
@@ -1448,7 +1457,8 @@ alloc:
 	} else {
 		pmd_t entry;
 		entry = mk_huge_pmd(new_page, vma->vm_page_prot);
-		entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
+		if (!unshare)
+			entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
 		pmdp_huge_clear_flush_notify(vma, haddr, vmf->pmd);
 		page_add_new_anon_rmap(new_page, vma, haddr, true);
 		mem_cgroup_commit_charge(new_page, memcg, false, true);
@@ -1462,7 +1472,8 @@ alloc:
 			page_remove_rmap(page, true);
 			put_page(page);
 		}
-		ret |= VM_FAULT_WRITE;
+		if (!unshare)
+			ret |= VM_FAULT_WRITE;
 	}
 	spin_unlock(vmf->ptl);
 out_mn:
@@ -1511,7 +1522,7 @@ struct page *follow_trans_huge_pmd(struct vm_area_struct *vma,
 
 	page = pmd_page(*pmd);
 	VM_BUG_ON_PAGE(!PageHead(page) && !is_zone_device_page(page), page);
-	if (gup_must_unshare(vma, flags, page))
+	if (!pmd_write(*pmd) && gup_must_unshare(vma, flags, page))
 		return ERR_PTR(-EMLINK);
 	if (flags & FOLL_TOUCH)
 		touch_pmd(vma, addr, pmd, flags);

@@ -541,7 +541,7 @@ retry:
 	}
 
 	page = vm_normal_page(vma, address, pte);
-	if (page && gup_must_unshare(vma, flags, page)) {
+	if (page && !pte_write(pte) && gup_must_unshare(vma, flags, page)) {
 		pte_unmap_unlock(ptep, ptl);
 		return ERR_PTR(-EMLINK);
 	}
@@ -949,7 +949,8 @@ unmap:
  * is, *@locked will be set to 0 and -EBUSY returned.
  */
 static int faultin_page(struct task_struct *tsk, struct vm_area_struct *vma,
-		unsigned long address, unsigned int *flags, int *locked)
+		unsigned long address, unsigned int *flags, bool unshare,
+		int *locked)
 {
 	unsigned int fault_flags = 0;
 	vm_fault_t ret;
@@ -971,6 +972,11 @@ static int faultin_page(struct task_struct *tsk, struct vm_area_struct *vma,
 		 * can co-exist
 		 */
 		fault_flags |= FAULT_FLAG_TRIED;
+	}
+	if (unshare) {
+		fault_flags |= FAULT_FLAG_UNSHARE;
+		/* FAULT_FLAG_WRITE and FAULT_FLAG_UNSHARE are incompatible */
+		VM_WARN_ON_ONCE(fault_flags & FAULT_FLAG_WRITE);
 	}
 
 	ret = handle_mm_fault(vma, address, fault_flags);
@@ -1215,29 +1221,9 @@ retry:
 		cond_resched();
 
 		page = follow_page_mask(vma, start, foll_flags, &ctx);
-		if (!page) {
+		if (!page || PTR_ERR(page) == -EMLINK) {
 			ret = faultin_page(tsk, vma, start, &foll_flags,
-					   locked);
-			switch (ret) {
-			case 0:
-				goto retry;
-			case -EBUSY:
-			case -EAGAIN:
-				ret = 0;
-				/* FALLTHRU */
-			case -EFAULT:
-			case -ENOMEM:
-			case -EHWPOISON:
-				goto out;
-			case -ENOENT:
-				goto next_page;
-			}
-			BUG();
-		} else if (PTR_ERR(page) == -EMLINK) {
-			unsigned int unshare_flags = foll_flags | FOLL_WRITE;
-
-			ret = faultin_page(tsk, vma, start, &unshare_flags,
-					   locked);
+					   PTR_ERR(page) == -EMLINK, locked);
 			switch (ret) {
 			case 0:
 				goto retry;
@@ -2307,7 +2293,7 @@ static int gup_pte_range(pmd_t pmd, unsigned long addr, unsigned long end,
 			goto pte_unmap;
 		}
 
-		if (gup_must_unshare(NULL, flags | FOLL_GET, page)) {
+		if (!pte_write(pte) && gup_must_unshare(NULL, flags, page)) {
 			gup_put_page(page, 1, flags);
 			goto pte_unmap;
 		}
@@ -2552,7 +2538,7 @@ static int gup_huge_pmd(pmd_t orig, pmd_t *pmdp, unsigned long addr,
 		return 0;
 	}
 
-	if (gup_must_unshare(NULL, flags | FOLL_GET, head)) {
+	if (!pmd_write(orig) && gup_must_unshare(NULL, flags, head)) {
 		*nr -= refs;
 		gup_put_page(head, refs, flags);
 		return 0;
@@ -2594,6 +2580,12 @@ static int gup_huge_pud(pud_t orig, pud_t *pudp, unsigned long addr,
 	}
 
 	if (unlikely(pud_val(orig) != pud_val(*pudp))) {
+		*nr -= refs;
+		gup_put_page(head, refs, flags);
+		return 0;
+	}
+
+	if (!pud_write(orig) && gup_must_unshare(NULL, flags, head)) {
 		*nr -= refs;
 		gup_put_page(head, refs, flags);
 		return 0;
