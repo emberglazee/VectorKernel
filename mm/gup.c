@@ -2854,6 +2854,7 @@ static int internal_get_user_pages_fast(unsigned long start, int nr_pages,
 					struct page **pages)
 {
 	unsigned long addr, len, end;
+	unsigned int seq;
 	int nr = 0, ret = 0;
 
 	if (WARN_ON_ONCE(!is_valid_gup_flags(gup_flags)))
@@ -2876,9 +2877,33 @@ static int internal_get_user_pages_fast(unsigned long start, int nr_pages,
 	    gup_fast_permitted(start, end)) {
 		unsigned long flags;
 
-		local_irq_save(flags);
-		gup_pgd_range(addr, end, gup_flags, pages, &nr);
-		local_irq_restore(flags);
+		/*
+		 * When pinning pages for DMA (FOLL_PIN), a concurrent
+		 * fork() in copy_page_range() write-protects COW PTEs
+		 * under mm->write_protect_seq. If a writer is already
+		 * active, skip GUP-fast entirely and let the slow path
+		 * below handle it (it serializes on the mmap_sem).
+		 */
+		if (!(gup_flags & FOLL_PIN) ||
+		    raw_seqcount_try_begin(&current->mm->write_protect_seq,
+					   &seq)) {
+			local_irq_save(flags);
+			gup_pgd_range(addr, end, gup_flags, pages, &nr);
+			local_irq_restore(flags);
+
+			/*
+			 * If fork() write-protected pages while we were
+			 * pinning, the pins may refer to pages that are no
+			 * longer mapped writable/exclusive as expected:
+			 * drop them and fall back to slow GUP.
+			 */
+			if ((gup_flags & FOLL_PIN) &&
+			    read_seqcount_retry(&current->mm->write_protect_seq,
+						seq)) {
+				unpin_user_pages(pages, nr);
+				nr = 0;
+			}
+		}
 		ret = nr;
 	}
 
