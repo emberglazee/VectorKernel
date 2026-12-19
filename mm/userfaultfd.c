@@ -977,7 +977,7 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 			smp_mb();
 		if (page_maybe_dma_pinned(page)) {
 			/* Page got pinned from under us: put the PTE back. */
-			set_pte_at(mm, src_addr, src_pte, orig_src_pte);
+			set_pte_at(mm, src_addr, src_pte, moved_pte);
 			unlock_page(page);
 			err = -EBUSY;
 			goto out_unlock_pt;
