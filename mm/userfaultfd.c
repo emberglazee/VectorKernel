@@ -972,6 +972,9 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 		 * The TLB flush is deferred until the move is committed.
 		 */
 		moved_pte = ptep_get_and_clear(mm, src_addr, src_pte);
+		/* Paired with smp_mb__after_atomic() in try_grab_compound_head(). */
+		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
+			smp_mb();
 		if (page_maybe_dma_pinned(page)) {
 			/* Page got pinned from under us: put the PTE back. */
 			set_pte_at(mm, src_addr, src_pte, orig_src_pte);
