@@ -226,6 +226,30 @@ ssize_t iov_iter_get_pages(struct iov_iter *i, struct page **pages,
 			size_t maxsize, unsigned maxpages, size_t *start);
 ssize_t iov_iter_get_pages_alloc(struct iov_iter *i, struct page ***pages,
 			size_t maxsize, size_t *start);
+
+typedef unsigned int __bitwise iov_iter_extraction_t;
+
+/* Allow P2PDMA on the extracted pages (ignored: 5.4 GUP has no P2PDMA) */
+#define ITER_ALLOW_P2PDMA	((__force iov_iter_extraction_t)0x01)
+
+ssize_t iov_iter_extract_pages(struct iov_iter *i, struct page ***pages,
+			       size_t maxsize, unsigned int maxpages,
+			       iov_iter_extraction_t extraction_flags,
+			       size_t *offset0);
+
+/**
+ * iov_iter_extract_will_pin - Indicate how pages from the iterator will
+ *                             be retained by iov_iter_extract_pages()
+ * @iter: The iterator
+ *
+ * %true indicates user-backed pages will have a FOLL_PIN placed on them
+ * that the caller must release with the unpin_user_page*() routines.
+ * %false indicates no refs or pins are taken.
+ */
+static inline bool iov_iter_extract_will_pin(const struct iov_iter *iter)
+{
+	return iter_is_iovec(iter);
+}
 int iov_iter_npages(const struct iov_iter *i, int maxpages);
 
 const void *dup_iter(struct iov_iter *new, struct iov_iter *old, gfp_t flags);

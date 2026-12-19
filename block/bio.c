@@ -872,18 +872,27 @@ int bio_add_page(struct bio *bio, struct page *page,
 }
 EXPORT_SYMBOL(bio_add_page);
 
+static inline void bio_release_page(struct bio *bio, struct page *page)
+{
+	if (bio_flagged(bio, BIO_PAGE_PINNED))
+		unpin_user_page(page);
+	else if (!bio_flagged(bio, BIO_NO_PAGE_REF) || is_zero_page(page))
+		put_page(page);
+}
+
 void bio_release_pages(struct bio *bio, bool mark_dirty)
 {
 	struct bvec_iter_all iter_all;
 	struct bio_vec *bvec;
 
-	if (bio_flagged(bio, BIO_NO_PAGE_REF))
+	if (!bio_flagged(bio, BIO_PAGE_PINNED) &&
+	    bio_flagged(bio, BIO_NO_PAGE_REF))
 		return;
 
 	bio_for_each_segment_all(bvec, bio, iter_all) {
 		if (mark_dirty)
 			set_page_dirty_lock(bvec->bv_page);
-		put_page(bvec->bv_page);
+		bio_release_page(bio, bvec->bv_page);
 	}
 }
 
@@ -912,8 +921,9 @@ static int __bio_iov_bvec_add_pages(struct bio *bio, struct iov_iter *iter)
  * @bio: bio to add pages to
  * @iter: iov iterator describing the region to be mapped
  *
- * Pins pages from *iter and appends them to @bio's bvec array. The
- * pages will have to be released using put_page() when done.
+ * Extracts pages from *iter and appends them to @bio's bvec array. The
+ * pages will have to be cleaned up in the way indicated by the
+ * BIO_PAGE_PINNED flag (see bio_release_pages()).
  * For multi-segment *iter, this function only adds pages from the
  * the next non-empty segment of the iov iterator.
  */
@@ -925,6 +935,7 @@ static int __bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter)
 	struct page **pages = (struct page **)bv;
 	bool same_page = false;
 	ssize_t size, left;
+	unsigned int nr_extracted;
 	unsigned len, i;
 	size_t offset;
 
@@ -936,9 +947,12 @@ static int __bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter)
 	BUILD_BUG_ON(PAGE_PTRS_PER_BVEC < 2);
 	pages += entries_left * (PAGE_PTRS_PER_BVEC - 1);
 
-	size = iov_iter_get_pages(iter, pages, LONG_MAX, nr_pages, &offset);
+	size = iov_iter_extract_pages(iter, &pages, LONG_MAX, nr_pages, 0,
+				      &offset);
 	if (unlikely(size <= 0))
 		return size ? size : -EFAULT;
+
+	nr_extracted = DIV_ROUND_UP(size + offset, PAGE_SIZE);
 
 	for (left = size, i = 0; left > 0; left -= len, i++) {
 		struct page *page = pages[i];
@@ -947,16 +961,24 @@ static int __bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter)
 
 		if (__bio_try_merge_page(bio, page, len, offset, &same_page)) {
 			if (same_page)
-				put_page(page);
+				bio_release_page(bio, page);
 		} else {
-			if (WARN_ON_ONCE(bio_full(bio, len)))
-                                return -EINVAL;
+			if (WARN_ON_ONCE(bio_full(bio, len))) {
+				/*
+				 * iov_iter_extract_pages() already advanced
+				 * the iterator: revert the unconsumed tail
+				 * and release the pages we did not consume.
+				 */
+				iov_iter_revert(iter, left);
+				while (i < nr_extracted)
+					bio_release_page(bio, pages[i++]);
+				return -EINVAL;
+			}
 			__bio_add_page(bio, page, len, offset);
 		}
 		offset = 0;
 	}
 
-	iov_iter_advance(iter, size);
 	return 0;
 }
 
@@ -987,6 +1009,11 @@ int bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter)
 
 	if (WARN_ON_ONCE(bio->bi_vcnt))
 		return -EINVAL;
+
+	if (iov_iter_extract_will_pin(iter))
+		bio_set_flag(bio, BIO_PAGE_PINNED);
+	else
+		bio_set_flag(bio, BIO_NO_PAGE_REF);
 
 	do {
 		if (is_bvec)
@@ -1403,15 +1430,22 @@ struct bio *bio_map_user_iov(struct request_queue *q,
 	if (!bio)
 		return ERR_PTR(-ENOMEM);
 
+	if (iov_iter_extract_will_pin(iter))
+		bio_set_flag(bio, BIO_PAGE_PINNED);
+	else
+		bio_set_flag(bio, BIO_NO_PAGE_REF);
+
 	while (iov_iter_count(iter)) {
-		struct page **pages;
+		struct page **pages = NULL;
 		ssize_t bytes;
 		size_t offs, added = 0;
 		int npages;
 
-		bytes = iov_iter_get_pages_alloc(iter, &pages, LONG_MAX, &offs);
+		bytes = iov_iter_extract_pages(iter, &pages, LONG_MAX,
+					       BIO_MAX_PAGES, 0, &offs);
 		if (unlikely(bytes <= 0)) {
 			ret = bytes ? bytes : -EFAULT;
+			kvfree(pages);
 			goto out_unmap;
 		}
 
@@ -1432,7 +1466,7 @@ struct bio *bio_map_user_iov(struct request_queue *q,
 				if (!__bio_add_pc_page(q, bio, page, n, offs,
 						&same_page)) {
 					if (same_page)
-						put_page(page);
+						bio_release_page(bio, page);
 					break;
 				}
 
@@ -1446,7 +1480,7 @@ struct bio *bio_map_user_iov(struct request_queue *q,
 		 * release the pages we didn't map into the bio, if any
 		 */
 		while (j < npages)
-			put_page(pages[j++]);
+			bio_release_page(bio, pages[j++]);
 		kvfree(pages);
 		/* couldn't stuff something into bio? */
 		if (bytes)
