@@ -3141,6 +3141,40 @@ void unmap_mapping_range(struct address_space *mapping,
 }
 EXPORT_SYMBOL(unmap_mapping_range);
 
+/* Sanity check that a page is fully exclusive. */
+static void check_swap_exclusive(swp_entry_t entry)
+{
+	/* Called under PT locked and page locked, the swap count is stable */
+	VM_WARN_ON_ONCE(__swap_count(entry) != 1);
+}
+
+static inline bool should_try_to_free_swap(swp_entry_t entry,
+					   struct page *page,
+					   struct vm_area_struct *vma,
+					   bool exclusive, bool write_fault)
+{
+	if (!PageSwapCache(page))
+		return false;
+	/*
+	 * Always try to free swap cache for SWP_SYNCHRONOUS_IO devices.
+	 * Swap cache can help save some IO or memory overhead, but these
+	 * devices are fast, and meanwhile, swap cache pinning the slot
+	 * deferring the release of metadata or fragmentation is a more
+	 * critical issue.
+	 */
+	if (swp_swap_info(entry)->flags & SWP_SYNCHRONOUS_IO)
+		return true;
+	if (mem_cgroup_swap_full(page) || (vma->vm_flags & VM_LOCKED) ||
+	    PageMlocked(page))
+		return true;
+
+	/*
+	 * Free the swapcache only if we are the exclusive user and
+	 * this is a write fault.
+	 */
+	return write_fault && exclusive;
+}
+
 /*
  * We enter with non-exclusive mmap_sem (to exclude vma changes,
  * but allow concurrent faults), and pte mapped but not yet locked.
@@ -3159,6 +3193,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	int locked;
 	int exclusive = 0;
 	bool exclusive_pte;
+	bool write_fault = vmf->flags & FAULT_FLAG_WRITE;
 	vm_fault_t ret = 0;
 
 	if (!pte_unmap_same(vma->vm_mm, vmf->pmd, vmf->pte, vmf->orig_pte))
@@ -3302,20 +3337,50 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	inc_mm_counter_fast(vma->vm_mm, MM_ANONPAGES);
 	dec_mm_counter_fast(vma->vm_mm, MM_SWAPENTS);
 	pte = mk_pte(page, vma->vm_page_prot);
+
 	/*
-	 * FAULT_FLAG_UNSHARE must never map the page writable: only a
-	 * FAULT_FLAG_WRITE fault may grant write access (and set
-	 * VM_FAULT_WRITE) here. An unshare fault on a swap entry maps the
-	 * page read-only (exclusive only if the swap PTE was marked
-	 * exclusive); GUP then retries and unshares via do_wp_page() if
-	 * the mapped page is still shared. Full swap exclusivity rules
-	 * (fresh pages, swap-cache/writeback) are Phase 5.
+	 * Determine exclusiveness under the PT lock (protecting against
+	 * concurrent fork() sharing this swap entry) and the page lock,
+	 * following mainline do_swap_page(). FAULT_FLAG_UNSHARE must
+	 * never map the page writable: only a FAULT_FLAG_WRITE fault
+	 * may grant write access (and set VM_FAULT_WRITE) here.
 	 */
-	if (!PageKsm(page) &&
-	    ((vmf->flags & FAULT_FLAG_WRITE) ?
-	     reuse_swap_page(page, NULL) : exclusive_pte)) {
-		exclusive = RMAP_EXCLUSIVE;
-		if (vmf->flags & FAULT_FLAG_WRITE) {
+	if (!PageKsm(page)) {
+		/* Re-read under the PT lock, after the pte_same() check. */
+		exclusive_pte = pte_swp_exclusive(vmf->orig_pte);
+		if (exclusive_pte)
+			check_swap_exclusive(entry);
+
+		if (page != swapcache) {
+			/*
+			 * We have a fresh page that is not exposed to the
+			 * swapcache (synchronous-IO swapin skipping the
+			 * cache, or a KSM copy) -> certainly exclusive.
+			 */
+			exclusive = RMAP_EXCLUSIVE;
+		} else if (write_fault) {
+			if (reuse_swap_page(page, NULL))
+				exclusive = RMAP_EXCLUSIVE;
+		} else if (exclusive_pte && __swap_count(entry) == 1) {
+			exclusive = RMAP_EXCLUSIVE;
+		}
+
+		if (exclusive && PageSwapCache(page) && PageWriteback(page) &&
+		    (swp_swap_info(entry)->flags & SWP_STABLE_WRITES)) {
+			/*
+			 * Not all swap backends support concurrent page
+			 * modifications while under writeback, so we must
+			 * not map the page exclusive (and writable) while
+			 * it may still be written back. Drop the exclusive
+			 * marker and map it read-only; a later write fault
+			 * will COW. (Writeback only starts once the page
+			 * is fully unmapped, so no GUP pin can appear on
+			 * it in the meantime.)
+			 */
+			exclusive = 0;
+		}
+
+		if (exclusive && write_fault) {
 			pte = maybe_mkwrite(pte_mkdirty(pte), vma);
 			vmf->flags &= ~FAULT_FLAG_WRITE;
 			ret |= VM_FAULT_WRITE;
@@ -3340,9 +3405,12 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 			activate_page(page);
 	}
 
+	/* A writable anon PTE must reference an exclusive page. */
+	VM_BUG_ON_PAGE(PageAnon(page) && pte_write(vmf->orig_pte) &&
+		       !PageAnonExclusive(page), page);
+
 	swap_free(entry);
-	if (mem_cgroup_swap_full(page) ||
-	    (vma->vm_flags & VM_LOCKED) || PageMlocked(page))
+	if (should_try_to_free_swap(entry, page, vma, exclusive, write_fault))
 		try_to_free_swap(page);
 	unlock_page(page);
 	if (page != swapcache && swapcache) {
