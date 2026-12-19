@@ -947,7 +947,8 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 		if (IS_ENABLED(CONFIG_HAVE_FAST_GUP))
 			smp_rmb();
 		if (!page || !PageAnon(page) || PageKsm(page) ||
-		    !PageAnonExclusive(page) || page_mapcount(page) != 1) {
+		    !PageAnonExclusive(page) || page_mapcount(page) != 1 ||
+		    page_maybe_dma_pinned(page)) {
 			err = -EBUSY;
 			goto out_unlock_pt;
 		}
@@ -962,10 +963,26 @@ ssize_t move_pages(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
 			goto out_unlock_pt;
 		}
 
-		moved_pte = ptep_clear_flush(src_vma, src_addr, src_pte);
+		/*
+		 * Clear the source PTE without flushing yet, so we can
+		 * restore it if the page got pinned concurrently (a
+		 * GUP-fast pin that raced our checks above will have
+		 * elevated the refcount by the FOLL_PIN bias; a pin
+		 * attempted after the clear fails on the missing PTE).
+		 * The TLB flush is deferred until the move is committed.
+		 */
+		moved_pte = ptep_get_and_clear(mm, src_addr, src_pte);
+		if (page_maybe_dma_pinned(page)) {
+			/* Page got pinned from under us: put the PTE back. */
+			set_pte_at(mm, src_addr, src_pte, orig_src_pte);
+			unlock_page(page);
+			err = -EBUSY;
+			goto out_unlock_pt;
+		}
 		page_move_anon_rmap(page, dst_vma);
 		page->index = linear_page_index(dst_vma, dst_addr);
 		set_pte_at(mm, dst_addr, dst_pte, moved_pte);
+		flush_tlb_page(src_vma, src_addr);
 		update_mmu_cache(dst_vma, dst_addr, dst_pte);
 		unlock_page(page);
 		copied = true;
