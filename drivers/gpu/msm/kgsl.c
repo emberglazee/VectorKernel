@@ -2515,10 +2515,11 @@ static int memdesc_sg_virt(struct kgsl_memdesc *memdesc, unsigned long useraddr)
 		ret = -EFAULT;
 		goto out;
 	}
-	up_read(&current->mm->mmap_sem);
 
+	/* pin_user_pages() requires mmap_sem held, like get_user_pages(). */
 	npages = pin_user_pages(useraddr, sglen,
 				write | FOLL_LONGTERM, pages, NULL);
+	up_read(&current->mm->mmap_sem);
 
 	ret = (npages < 0) ? (int)npages : 0;
 	if (ret)

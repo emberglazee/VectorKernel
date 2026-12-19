@@ -1861,6 +1861,15 @@ static ssize_t iov_iter_extract_user_pages(struct iov_iter *i,
 	if (iov_iter_rw(i) != WRITE)
 		gup_flags |= FOLL_WRITE;
 
+	/* Skip zero-length leading segments, like the kvec/bvec helpers. */
+	while (i->nr_segs && i->iov->iov_len == i->iov_offset) {
+		i->iov_offset = 0;
+		i->nr_segs--;
+		i->iov++;
+	}
+	if (!i->nr_segs)
+		return 0;
+
 	addr = (unsigned long)i->iov->iov_base + i->iov_offset;
 	maxsize = min(maxsize, i->iov->iov_len - i->iov_offset);
 	*offset0 = offset = addr % PAGE_SIZE;
