@@ -15,6 +15,7 @@
 #include <linux/atomic.h>
 #include <linux/debug_locks.h>
 #include <linux/mm_types.h>
+#include <linux/sched/coredump.h> /* MMF_HAS_PINNED */
 #include <linux/mmap_lock.h>
 #include <linux/range.h>
 #include <linux/pfn.h>
