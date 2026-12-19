@@ -511,17 +511,11 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 			count_vm_vma_lock_event(VMA_LOCK_MISS);
 			goto lock_mmap;
 		}
-		if (unlikely(userfaultfd_armed(vma) || is_vm_hugetlb_page(vma))) {
-			vma_end_read(vma);
-			count_vm_vma_lock_event(VMA_LOCK_ABORT);
-			goto lock_mmap;
-		}
-		if (!vma_is_anonymous(vma) &&
-		    unlikely(((mm_flags & FAULT_FLAG_WRITE) &&
-			      (vma->vm_flags & VM_SHARED)) ||
-			     (vma->vm_flags & (VM_PFNMAP | VM_IO)) ||
-			     !vma->vm_file || !vma->vm_ops ||
-			     !vma->vm_ops->map_pages)) {
+		/*
+		 * Hugetlb faults are not supported under the per-VMA lock.
+		 * When CONFIG_HUGETLB_PAGE is disabled this is compiled out.
+		 */
+		if (unlikely(is_vm_hugetlb_page(vma))) {
 			vma_end_read(vma);
 			count_vm_vma_lock_event(VMA_LOCK_ABORT);
 			goto lock_mmap;
@@ -534,20 +528,26 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 		}
 		fault = handle_mm_fault(vma, addr & PAGE_MASK,
 					mm_flags | FAULT_FLAG_VMA_LOCK);
+		if (!(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED)))
+			vma_end_read(vma);
 
 		if (!(fault & VM_FAULT_RETRY)) {
-			vma_end_read(vma);
 			count_vm_vma_lock_event(VMA_LOCK_SUCCESS);
 			major |= fault & VM_FAULT_MAJOR;
-			if (fault_signal_pending(fault, regs)) {
-				if (!user_mode(regs))
-					goto no_context;
-				return 0;
-			}
 			goto done;
 		}
 		lockdep_assert_none_held_once();
 		count_vm_vma_lock_event(VMA_LOCK_RETRY);
+		major |= fault & VM_FAULT_MAJOR;
+		if (fault & VM_FAULT_MAJOR)
+			mm_flags |= FAULT_FLAG_TRIED;
+
+		/* Quick path to respond to signals */
+		if (fault_signal_pending(fault, regs)) {
+			if (!user_mode(regs))
+				goto no_context;
+			return 0;
+		}
 	}
 
 lock_mmap:
@@ -584,6 +584,10 @@ retry:
 			goto no_context;
 		return 0;
 	}
+
+	/* The fault is fully completed (including releasing mmap lock) */
+	if (fault & VM_FAULT_COMPLETED)
+		goto done;
 
 	if (fault & VM_FAULT_RETRY) {
 		if (mm_flags & FAULT_FLAG_ALLOW_RETRY) {
