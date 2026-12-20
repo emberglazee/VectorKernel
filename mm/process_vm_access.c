@@ -42,12 +42,10 @@ static int process_vm_rw_pages(struct page **pages,
 		if (copy > len)
 			copy = len;
 
-		if (vm_write) {
+		if (vm_write)
 			copied = copy_page_from_iter(page, offset, copy, iter);
-			set_page_dirty_lock(page);
-		} else {
+		else
 			copied = copy_page_to_iter(page, offset, copy, iter);
-		}
 		len -= copied;
 		if (copied < copy && iov_iter_count(iter))
 			return -EFAULT;
@@ -106,8 +104,8 @@ static int process_vm_rw_single_vec(unsigned long addr,
 		 * current/current->mm
 		 */
 		down_read(&mm->mmap_sem);
-		pages = get_user_pages_remote(task, mm, pa, pages, flags,
-					      process_pages, NULL, &locked);
+		pages = pin_user_pages_remote(task, mm, pa, pages, flags,
+					     process_pages, NULL, &locked);
 		if (locked)
 			up_read(&mm->mmap_sem);
 		if (pages <= 0)
@@ -124,8 +122,9 @@ static int process_vm_rw_single_vec(unsigned long addr,
 		start_offset = 0;
 		nr_pages -= pages;
 		pa += pages * PAGE_SIZE;
-		while (pages)
-			put_page(process_pages[--pages]);
+
+		/* If vm_write is set, the pages need to be made dirty: */
+		unpin_user_pages_dirty_lock(process_pages, pages, vm_write);
 	}
 
 	return rc;
@@ -166,7 +165,7 @@ static ssize_t process_vm_rw_core(pid_t pid, struct iov_iter *iter,
 
 	/*
 	 * Work out how many pages of struct pages we're going to need
-	 * when eventually calling get_user_pages
+	 * when eventually calling pin_user_pages_remote
 	 */
 	for (i = 0; i < riovcnt; i++) {
 		iov_len = rvec[i].iov_len;
