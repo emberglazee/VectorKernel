@@ -33,6 +33,12 @@
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
+#include <linux/mm.h>
+#include <linux/pagewalk.h>
+#include <linux/pid.h>
+#include <linux/sched/mm.h>
+#include <linux/swap.h>
+#include <linux/swapops.h>
 
 #include "zram_drv.h"
 
@@ -1969,6 +1975,155 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 #define RECOMPRESS_IDLE		(1 << 0)
 #define RECOMPRESS_HUGE		(1 << 1)
 
+struct zram_pid_walk_ctx {
+	struct zram *zram;
+	u32 *indices;
+	unsigned long nr_indices;
+	unsigned long max_indices;
+	unsigned long nr_pages;
+};
+
+static int zram_pid_swap_pte(pte_t *ptep, unsigned long addr,
+			     unsigned long next, struct mm_walk *walk)
+{
+	struct zram_pid_walk_ctx *ctx = walk->private;
+	struct swap_info_struct *si;
+	swp_entry_t entry;
+	pte_t pte = *ptep;
+
+	if (pte_none(pte) || pte_present(pte) || !is_swap_pte(pte))
+		return 0;
+
+	entry = pte_to_swp_entry(pte);
+	if (non_swap_entry(entry))
+		return 0;
+
+	si = swp_swap_info(entry);
+	if (!si || !si->bdev || si->bdev->bd_disk != ctx->zram->disk)
+		return 0;
+
+	if (swp_offset(entry) >= ctx->nr_pages)
+		return 0;
+
+	if (ctx->indices && ctx->nr_indices < ctx->max_indices)
+		ctx->indices[ctx->nr_indices] = swp_offset(entry);
+
+	ctx->nr_indices++;
+	return 0;
+}
+
+static const struct mm_walk_ops zram_pid_walk_ops = {
+	.pte_entry = zram_pid_swap_pte,
+};
+
+/*
+ * Collect the zram slots backing a process's swapped-out pages. The page
+ * table walk runs twice: once to count, once to fill an array allocated
+ * outside the pte callback.
+ */
+static int zram_collect_pid_swaps(struct zram *zram, int pid,
+				  u32 **indices_out,
+				  unsigned long *nr_swaps_out,
+				  unsigned long nr_pages)
+{
+	struct zram_pid_walk_ctx ctx = {
+		.zram = zram,
+		.nr_pages = nr_pages,
+	};
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct pid *pid_struct;
+	unsigned long count;
+	u32 *indices;
+	int err = 0;
+
+	*indices_out = NULL;
+	*nr_swaps_out = 0;
+
+	pid_struct = find_get_pid(pid);
+	if (!pid_struct)
+		return -ESRCH;
+
+	task = get_pid_task(pid_struct, PIDTYPE_PID);
+	put_pid(pid_struct);
+	if (!task)
+		return -ESRCH;
+
+	mm = get_task_mm(task);
+	put_task_struct(task);
+	if (!mm)
+		return 0;
+
+	down_read(&mm->mmap_sem);
+
+	if (!mm->highest_vm_end)
+		goto out;
+
+	err = walk_page_range(mm, 0, mm->highest_vm_end,
+			      &zram_pid_walk_ops, &ctx);
+	if (err)
+		goto out;
+
+	count = ctx.nr_indices;
+	if (!count)
+		goto out;
+
+	indices = kvmalloc_array(count, sizeof(u32), GFP_KERNEL);
+	if (!indices) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	ctx.indices = indices;
+	ctx.nr_indices = 0;
+	ctx.max_indices = count;
+
+	err = walk_page_range(mm, 0, mm->highest_vm_end,
+			      &zram_pid_walk_ops, &ctx);
+	if (err) {
+		kvfree(indices);
+		goto out;
+	}
+
+	*indices_out = indices;
+	*nr_swaps_out = min(ctx.nr_indices, count);
+out:
+	up_read(&mm->mmap_sem);
+	mmput(mm);
+	return err;
+}
+
+static int zram_recompress_slot(struct zram *zram, unsigned long index,
+				struct page *page, u32 mode, u32 threshold,
+				u32 prio, u32 prio_max)
+{
+	int err = 0;
+
+	zram_slot_lock(zram, index);
+
+	if (!zram_allocated(zram, index))
+		goto next;
+
+	if (mode & RECOMPRESS_IDLE &&
+	    !zram_test_flag(zram, index, ZRAM_IDLE))
+		goto next;
+
+	if (mode & RECOMPRESS_HUGE &&
+	    !zram_test_flag(zram, index, ZRAM_HUGE))
+		goto next;
+
+	if (zram_test_flag(zram, index, ZRAM_WB) ||
+	    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
+	    zram_test_flag(zram, index, ZRAM_SAME) ||
+	    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
+		goto next;
+
+	err = zram_recompress(zram, index, page, threshold, prio, prio_max);
+next:
+	zram_slot_unlock(zram, index);
+	return err;
+}
+
 static ssize_t recompress_store(struct device *dev,
 				struct device_attribute *attr,
 				const char *buf, size_t len)
@@ -1980,6 +2135,7 @@ static ssize_t recompress_store(struct device *dev,
 	u32 mode = 0, threshold = 0;
 	unsigned long index;
 	struct page *page;
+	int target_pid = 0;
 	ssize_t ret;
 
 	args = skip_spaces(buf);
@@ -2014,6 +2170,15 @@ static ssize_t recompress_store(struct device *dev,
 			algo = val;
 			continue;
 		}
+
+		if (!strcmp(param, "pid")) {
+			ret = kstrtoint(val, 10, &target_pid);
+			if (ret)
+				return ret;
+			if (target_pid <= 0)
+				return -EINVAL;
+			continue;
+		}
 	}
 
 	if (threshold >= huge_class_size)
@@ -2024,6 +2189,7 @@ static ssize_t recompress_store(struct device *dev,
 		ret = -EINVAL;
 		goto release_init_lock;
 	}
+	nr_pages = zram->disksize >> PAGE_SHIFT;
 
 	if (algo) {
 		bool found = false;
@@ -2052,40 +2218,51 @@ static ssize_t recompress_store(struct device *dev,
 	}
 
 	ret = len;
-	for (index = 0; index < nr_pages; index++) {
-		int err = 0;
 
-		zram_slot_lock(zram, index);
+	if (target_pid) {
+		u32 *indices = NULL;
+		unsigned long nr_swaps = 0, pos;
 
-		if (!zram_allocated(zram, index))
-			goto next;
+		ret = zram_collect_pid_swaps(zram, target_pid, &indices,
+					     &nr_swaps, nr_pages);
+		if (ret)
+			goto free_page;
 
-		if (mode & RECOMPRESS_IDLE &&
-		    !zram_test_flag(zram, index, ZRAM_IDLE))
-			goto next;
+		for (pos = 0; pos < nr_swaps; pos++) {
+			int err;
 
-		if (mode & RECOMPRESS_HUGE &&
-		    !zram_test_flag(zram, index, ZRAM_HUGE))
-			goto next;
+			index = indices[pos];
+			if (index >= nr_pages)
+				continue;
 
-		if (zram_test_flag(zram, index, ZRAM_WB) ||
-		    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
-		    zram_test_flag(zram, index, ZRAM_SAME) ||
-		    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
-			goto next;
+			err = zram_recompress_slot(zram, index, page, mode,
+						   threshold, prio, prio_max);
+			if (err) {
+				ret = err;
+				break;
+			}
 
-		err = zram_recompress(zram, index, page, threshold,
-				      prio, prio_max);
-next:
-		zram_slot_unlock(zram, index);
-		if (err) {
-			ret = err;
-			break;
+			cond_resched();
 		}
 
-		cond_resched();
+		if (indices)
+			kvfree(indices);
+	} else {
+		for (index = 0; index < nr_pages; index++) {
+			int err;
+
+			err = zram_recompress_slot(zram, index, page, mode,
+						   threshold, prio, prio_max);
+			if (err) {
+				ret = err;
+				break;
+			}
+
+			cond_resched();
+		}
 	}
 
+free_page:
 	__free_page(page);
 
 release_init_lock:
