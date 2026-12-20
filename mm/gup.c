@@ -186,6 +186,18 @@ static void gup_put_page(struct page *page, int refs, unsigned int flags)
 		refs *= GUP_PIN_COUNTING_BIAS;
 	}
 	VM_BUG_ON_PAGE(page_ref_count(page) < refs, page);
+	if (IS_ENABLED(CONFIG_DEV_PAGEMAP_OPS) && !(flags & FOLL_PIN)) {
+		/*
+		 * put_page() has to catch the refcount transition from 2 to 1
+		 * for devmap-managed pages (their idle refcount is 1, and the
+		 * driver's page_free callback runs there), so keep the basic
+		 * put path for FOLL_GET pages when devmap ops are compiled in.
+		 */
+		if (refs > 1)
+			page_ref_sub(page, refs - 1);
+		put_page(page);
+		return;
+	}
 	if (page_ref_sub_and_test(page, refs))
 		__put_page(page);
 }
