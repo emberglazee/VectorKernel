@@ -1377,6 +1377,8 @@ gc_more:
 	}
 
 	seg_freed = do_garbage_collect(sbi, segno, &gc_list, gc_type);
+	if (seg_freed < 0)
+		goto stop;
 	if (gc_type == FG_GC && seg_freed == sbi->segs_per_sec)
 		sec_freed++;
 	total_freed += seg_freed;
