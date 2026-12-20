@@ -186,9 +186,8 @@ static void gup_put_page(struct page *page, int refs, unsigned int flags)
 		refs *= GUP_PIN_COUNTING_BIAS;
 	}
 	VM_BUG_ON_PAGE(page_ref_count(page) < refs, page);
-	if (refs > 1)
-		page_ref_sub(page, refs - 1);
-	put_page(page);
+	if (page_ref_sub_and_test(page, refs))
+		__put_page(page);
 }
 
 /*
