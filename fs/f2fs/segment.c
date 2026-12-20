@@ -273,6 +273,7 @@ next:
 		if (drop || recover) {
 			ClearPageUptodate(page);
 			clear_cold_data(page);
+			clear_page_private_gcing(page);
 		}
 		f2fs_clear_page_private(page);
 		f2fs_put_page(page, 1);
@@ -3064,6 +3065,8 @@ static int __get_segment_type_6(struct f2fs_io_info *fio)
 	if (fio->type == DATA) {
 		struct inode *inode = fio->page->mapping->host;
 
+		if (page_private_gcing(fio->page))
+			return CURSEG_COLD_DATA;
 		if (is_cold_data(fio->page) || file_is_cold(inode) ||
 				f2fs_compressed_file(inode))
 			return CURSEG_COLD_DATA;
