@@ -442,8 +442,22 @@ static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
 				 QDF_MAC_ADDR_SIZE))
 			return QDF_STATUS_SUCCESS;
 	}
-	if (g_inj_tx_vdev.target_peer_count >= WMA_INJ_PEER_TABLE_SIZE)
-		return QDF_STATUS_E_RESOURCES;
+	/*
+	 * The STA helper vdev tolerates only ONE extra target peer: with two
+	 * target peers present the first PEER_DELETE asserts the WLAN root PD
+	 * (verified 2026-12-28; dmesg crash landed 0.7 ms after the delete
+	 * command, before VDEV_STOP/DELETE).  Keep a single dynamic slot and
+	 * rotate it when the unicast destination changes.
+	 */
+	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
+		wma_info("Injection target peer rotate: delete %pM",
+			 g_inj_tx_vdev.target_peers[i]);
+		wmi_unified_peer_delete_send(wma->wmi_handle,
+					     g_inj_tx_vdev.target_peers[i],
+					     g_inj_tx_vdev.vdev_id);
+		msleep(200);
+	}
+	g_inj_tx_vdev.target_peer_count = 0;
 
 	qdf_mem_zero(&pcreate, sizeof(pcreate));
 	pcreate.peer_addr = peer_mac;
@@ -455,12 +469,15 @@ static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
 			 status);
 		return status;
 	}
-	msleep(50);
+	/* Firmware processes peer create asynchronously; a short wait proved
+	 * marginal on 2.4 GHz (unicast deauth dropped until the peer became
+	 * usable) — wait before authorize and again before TX. */
+	msleep(150);
 	wma_set_peer_param(wma, peer_mac, WMI_HOST_PEER_AUTHORIZE, 1,
 			   g_inj_tx_vdev.vdev_id);
-	qdf_mem_copy(g_inj_tx_vdev.target_peers[g_inj_tx_vdev.target_peer_count],
-		     peer_mac, QDF_MAC_ADDR_SIZE);
-	g_inj_tx_vdev.target_peer_count++;
+	msleep(50);
+	qdf_mem_copy(g_inj_tx_vdev.target_peers[0], peer_mac, QDF_MAC_ADDR_SIZE);
+	g_inj_tx_vdev.target_peer_count = 1;
 	wma_info("Injection target peer created: %pM on helper vdev %u",
 		 peer_mac, g_inj_tx_vdev.vdev_id);
 	return QDF_STATUS_SUCCESS;
@@ -489,27 +506,29 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 	 * pending DELETE and firmware asserts.
 	 */
 
-	/* 1. PEER_DELETE (unicast target peers + self peer) */
+	/* 1. PEER_DELETE (single target peer + self peer).
+	 * Waits are deliberate: firmware processes these asynchronously and
+	 * asserts if the next command / VDEV_STOP arrives too early. */
 	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
 		wmi_unified_peer_delete_send(wma->wmi_handle,
 					     g_inj_tx_vdev.target_peers[i],
 					     g_inj_tx_vdev.vdev_id);
-		msleep(20);
+		msleep(200);
 	}
 	wmi_unified_peer_delete_send(wma->wmi_handle,
 				     g_inj_tx_vdev.mac_addr,
 				     g_inj_tx_vdev.vdev_id);
-	msleep(100);
+	msleep(200);
 
 	/* 2. VDEV_STOP (we did VDEV_START during create) */
 	wmi_unified_vdev_stop_send(wma->wmi_handle,
 				   g_inj_tx_vdev.vdev_id);
-	msleep(100);
+	msleep(150);
 
 	/* 3. VDEV_DELETE */
 	wmi_unified_vdev_delete_send(wma->wmi_handle,
 				     g_inj_tx_vdev.vdev_id);
-	msleep(100);
+	msleep(150);
 
 	wma_info("Injection TX helper vdev destroyed: vdev_id=%u",
 		 g_inj_tx_vdev.vdev_id);
