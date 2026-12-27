@@ -64,6 +64,7 @@
 #include "wlan_hdd_wmm.h"
 #include "wma_types.h"
 #include "wma.h"
+#include "wma_frame_inject.h"
 #include "wma_twt.h"
 #include "wlan_hdd_misc.h"
 #include "wlan_hdd_nan.h"
@@ -25140,12 +25141,22 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 	}
 	adapter->monitor_mode_vdev_up_in_progress = true;
 
+	/* Quiesce injection and release the hidden helper vdev pre-switch. */
+	status = wma_injection_channel_change_begin(adapter->vdev_id,
+						     chandef->chan->center_freq);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		hdd_warn("failed to quiesce monitor injection: %d", status);
+		adapter->monitor_mode_vdev_up_in_progress = false;
+		return qdf_status_to_os_return(status);
+	}
+
 	status = sme_roam_channel_change_req(mac_handle, bssid,
 					     &roam_profile.ch_params,
 					     &roam_profile);
 	if (status) {
 		hdd_err_rl("Failed to set sme_RoamChannel for monitor mode status: %d",
 			   status);
+		wma_injection_channel_change_end();
 		adapter->monitor_mode_vdev_up_in_progress = false;
 		ret = qdf_status_to_os_return(status);
 		return ret;
@@ -25170,12 +25181,14 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 			hdd_err_rl("Failed monitor mode vdev up(status-%d)",
 				  status);
 
+		wma_injection_channel_change_end();
 		adapter->monitor_mode_vdev_up_in_progress = false;
 		return qdf_status_to_os_return(status);
 	}
 
 	adapter->mon_chan_freq = chandef->chan->center_freq;
 	adapter->mon_bandwidth = ch_width;
+	wma_injection_channel_change_end();
 
 	hdd_exit();
 

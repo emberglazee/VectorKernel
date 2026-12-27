@@ -134,6 +134,8 @@ struct wma_injection_queue_ctx {
 	qdf_atomic_t inflight_count; /* nbufs submitted to FW, not yet completed */
 	struct wma_injection_queue_stats stats;
 	bool is_initialized;
+	qdf_mutex_t tx_lock; /* serializes helper vdev setup/teardown */
+	bool cc_paused;      /* channel change in progress: drop new injections */
 };
 
 /* Statistics structure is defined in wma_frame_inject.h */
@@ -281,6 +283,11 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	if (g_inj_tx_vdev.created) {
 		if (g_inj_tx_vdev.chanfreq == chanfreq)
 			return QDF_STATUS_SUCCESS;
+		/* Wait for in-flight WMI completions before tearing down. */
+		for (i = 0; i < 50 &&
+			    qdf_atomic_read(&g_wma_injection_ctx.inflight_count);
+		     i++)
+			msleep(10);
 		/* Channel changed – tear down and recreate */
 		wma_injection_destroy_tx_vdev(wma);
 	}
@@ -525,6 +532,9 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
  */
 void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 {
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+	int retries;
+
 	if (!wma_handle) {
 		wma_err("Invalid WMA handle for pre-stop cleanup");
 		return;
@@ -543,25 +553,22 @@ void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 	wma_info("Pre-stop cleanup: destroying injection helper vdev_id=%u",
 		 g_inj_tx_vdev.vdev_id);
 
-	/* 1. PEER_DELETE */
-	wmi_unified_peer_delete_send(wma_handle->wmi_handle,
-				     g_inj_tx_vdev.mac_addr,
-				     g_inj_tx_vdev.vdev_id);
-	msleep(100);
-
-	/* 2. VDEV_STOP (we did VDEV_START during create) */
-	wmi_unified_vdev_stop_send(wma_handle->wmi_handle,
-				   g_inj_tx_vdev.vdev_id);
-	msleep(100);
-
-	/* 3. VDEV_DELETE */
-	wmi_unified_vdev_delete_send(wma_handle->wmi_handle,
-				     g_inj_tx_vdev.vdev_id);
-	msleep(100);
-
-	wma_info("Pre-stop cleanup: injection helper vdev destroyed: vdev_id=%u",
-		 g_inj_tx_vdev.vdev_id);
-	qdf_mem_zero(&g_inj_tx_vdev, sizeof(g_inj_tx_vdev));
+	/*
+	 * Reuse the canonical teardown: it also deletes any unicast target
+	 * peers.  The old open-coded copy here deleted only the self peer,
+	 * leaving target peers orphaned on the helper vdev; the firmware
+	 * asserted on VDEV_DELETE (root PD crash) whenever a unicast frame
+	 * had been injected in the session.  Wait for in-flight TX
+	 * completions and hold tx_lock so the send path cannot race.
+	 */
+	if (ctx->is_initialized)
+		qdf_mutex_acquire(&ctx->tx_lock);
+	for (retries = 0; retries < 50 &&
+			    qdf_atomic_read(&ctx->inflight_count); retries++)
+		msleep(10);
+	wma_injection_destroy_tx_vdev(wma_handle);
+	if (ctx->is_initialized)
+		qdf_mutex_release(&ctx->tx_lock);
 }
 
 static void
@@ -1095,6 +1102,8 @@ QDF_STATUS wma_init_injection_queue(tp_wma_handle wma_handle)
 	ctx->max_queue_size = WMA_FRAME_INJECT_MAX_QUEUE_SIZE;
 	qdf_mem_zero(&ctx->stats, sizeof(ctx->stats));
 	qdf_atomic_init(&ctx->inflight_count);
+	qdf_mutex_create(&ctx->tx_lock);
+	ctx->cc_paused = false;
 	ctx->is_initialized = true;
 
 	/* Arm the reaper */
@@ -1166,6 +1175,7 @@ QDF_STATUS wma_deinit_injection_queue(tp_wma_handle wma_handle)
 	/* Destroy queue and lock */
 	qdf_list_destroy(&ctx->queue);
 	qdf_spinlock_destroy(&ctx->queue_lock);
+	qdf_mutex_destroy(&ctx->tx_lock);
 
 	/* Mark as uninitialized */
 	ctx->is_initialized = false;
@@ -1426,6 +1436,78 @@ QDF_STATUS wma_flush_injection_queue(tp_wma_handle wma_handle)
 	return QDF_STATUS_SUCCESS;
 }
 
+/**
+ * wma_injection_channel_change_begin() - quiesce injection before set_mon_ch
+ * @monitor_vdev_id: monitor vdev whose channel is changing
+ * @chanfreq: new channel frequency in MHz
+ *
+ * Must be called from __wlan_hdd_cfg80211_set_mon_ch() BEFORE sending the
+ * channel-change request.  Pauses new injection sends, waits for in-flight
+ * WMI mgmt-TX completions, then destroys the hidden helper vdev while the
+ * monitor vdev is still on the old channel.  Destroying the helper from the
+ * injection send path raced the channel switch and crashed the WLAN root PD.
+ */
+QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
+					       uint32_t chanfreq)
+{
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+	tp_wma_handle wma;
+	uint32_t old_freq;
+	int retries;
+
+	if (!ctx->is_initialized)
+		return QDF_STATUS_SUCCESS;
+	if (!g_inj_tx_vdev.created)
+		return QDF_STATUS_SUCCESS;
+	if (!chanfreq)
+		return QDF_STATUS_E_INVAL;
+	if (g_inj_tx_vdev.monitor_vdev_id == monitor_vdev_id &&
+	    g_inj_tx_vdev.chanfreq == chanfreq)
+		return QDF_STATUS_SUCCESS;
+
+	wma = (tp_wma_handle)cds_get_context(QDF_MODULE_ID_WMA);
+	if (!wma)
+		return QDF_STATUS_E_INVAL;
+
+	qdf_mutex_acquire(&ctx->tx_lock);
+	ctx->cc_paused = true;
+
+	for (retries = 0; retries < 50; retries++) {
+		if (!qdf_atomic_read(&ctx->inflight_count))
+			break;
+		msleep(10);
+	}
+	if (qdf_atomic_read(&ctx->inflight_count))
+		wma_warn("Channel change: %d injection frame(s) still in flight",
+			 qdf_atomic_read(&ctx->inflight_count));
+
+	old_freq = g_inj_tx_vdev.chanfreq;
+	wma_injection_destroy_tx_vdev(wma);
+	qdf_mutex_release(&ctx->tx_lock);
+
+	wma_info("Injection helper released before monitor channel change (%u -> %u MHz)",
+		 old_freq, chanfreq);
+	return QDF_STATUS_SUCCESS;
+}
+
+/**
+ * wma_injection_channel_change_end() - resume injection after set_mon_ch
+ */
+void wma_injection_channel_change_end(void)
+{
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	if (!ctx->is_initialized)
+		return;
+
+	qdf_mutex_acquire(&ctx->tx_lock);
+	if (ctx->cc_paused) {
+		ctx->cc_paused = false;
+		wma_info("Injection resumed after monitor channel change");
+	}
+	qdf_mutex_release(&ctx->tx_lock);
+}
+
 QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 					  struct inject_frame_req *req,
 					  uint8_t vdev_id)
@@ -1467,6 +1549,12 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	if (!wma_handle->wmi_handle) {
 		wma_err("Invalid WMI handle in injection path");
 		return QDF_STATUS_E_INVAL;
+	}
+
+	if (g_wma_injection_ctx.is_initialized &&
+	    g_wma_injection_ctx.cc_paused) {
+		wma_debug("Injection paused for channel change; deferring frame");
+		return QDF_STATUS_E_AGAIN;
 	}
 
 	if (vdev_id >= wma_handle->max_bssid) {
@@ -1629,9 +1717,17 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 		 * FW _wlan_send_mgmt_to_host rejects MONITOR vdevs (falls
 		 * to a beacon-only path → DISCARD).  Route through a hidden
 		 * AP vdev instead, which the FW accepts for mgmt TX.
+		 * Serialize helper teardown (channel change) against setup.
 		 */
+		qdf_mutex_acquire(&g_wma_injection_ctx.tx_lock);
+		if (g_wma_injection_ctx.cc_paused) {
+			qdf_mutex_release(&g_wma_injection_ctx.tx_lock);
+			qdf_nbuf_free(wmi_buf);
+			return QDF_STATUS_E_AGAIN;
+		}
 		status = wma_injection_ensure_tx_vdev(wma_handle,
 						     vdev_id, tx_chanfreq);
+		qdf_mutex_release(&g_wma_injection_ctx.tx_lock);
 		if (QDF_IS_STATUS_ERROR(status)) {
 			wma_err("Failed to create injection TX helper vdev: %d",
 				status);

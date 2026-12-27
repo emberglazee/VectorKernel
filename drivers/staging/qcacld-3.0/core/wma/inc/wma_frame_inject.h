@@ -154,6 +154,23 @@ QDF_STATUS wma_deinit_injection_queue(tp_wma_handle wma_handle);
 void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle);
 
 /**
+ * wma_injection_channel_change_begin() - quiesce injection before channel change
+ * @monitor_vdev_id: monitor vdev whose channel is changing
+ * @chanfreq: new channel frequency in MHz
+ *
+ * Called from __wlan_hdd_cfg80211_set_mon_ch() before the channel-change
+ * request to pause injection, drain in-flight sends and destroy the hidden
+ * helper vdev while still on the old channel.
+ */
+QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
+					       uint32_t chanfreq);
+
+/**
+ * wma_injection_channel_change_end() - resume injection after channel change
+ */
+void wma_injection_channel_change_end(void);
+
+/**
  * wma_queue_injection_frame() - Queue frame for injection
  * @wma_handle: WMA handle
  * @req: Frame injection request
@@ -338,6 +355,16 @@ static inline QDF_STATUS wma_deinit_injection_queue(tp_wma_handle wma_handle)
 }
 
 static inline void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
+{
+}
+
+static inline QDF_STATUS wma_injection_channel_change_begin(
+	uint8_t monitor_vdev_id, uint32_t chanfreq)
+{
+	return QDF_STATUS_SUCCESS;
+}
+
+static inline void wma_injection_channel_change_end(void)
 {
 }
 
