@@ -198,12 +198,16 @@ static struct wma_injection_debug_info
  *   silently dropped by the host because no wlan_objmgr_vdev exists for
  *   the hidden vdev_id.
  */
+#define WMA_INJ_PEER_TABLE_SIZE 16
+
 struct wma_injection_tx_vdev {
 	bool created;
 	uint8_t vdev_id;
 	uint8_t monitor_vdev_id;
 	uint32_t chanfreq;
 	uint8_t mac_addr[QDF_MAC_ADDR_SIZE];
+	uint8_t target_peers[WMA_INJ_PEER_TABLE_SIZE][QDF_MAC_ADDR_SIZE];
+	uint8_t target_peer_count;
 };
 
 static struct wma_injection_tx_vdev g_inj_tx_vdev;
@@ -403,6 +407,59 @@ err_stop:
 }
 
 /**
+ * wma_injection_ensure_target_peer() - materialize firmware peer for unicast DA
+ * @wma: WMA handle
+ * @peer_mac: destination address of a unicast management frame
+ *
+ * The firmware's deauth/disassoc mgmt-TX path performs a peer lookup on the
+ * destination address and silently discards the frame when no peer object
+ * exists on the helper vdev (broadcast frames skip that lookup).  Create +
+ * authorize one WMI peer per unicast destination on demand.
+ */
+static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
+						   uint8_t *peer_mac)
+{
+	struct peer_create_params pcreate = {0};
+	QDF_STATUS status;
+	int i;
+
+	if (!wma || !wma->wmi_handle || !peer_mac || !g_inj_tx_vdev.created)
+		return QDF_STATUS_E_INVAL;
+	if (peer_mac[0] & 0x01) /* multicast/broadcast */
+		return QDF_STATUS_SUCCESS;
+	if (!qdf_mem_cmp(peer_mac, g_inj_tx_vdev.mac_addr, QDF_MAC_ADDR_SIZE))
+		return QDF_STATUS_SUCCESS;
+	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
+		if (!qdf_mem_cmp(peer_mac,
+				 g_inj_tx_vdev.target_peers[i],
+				 QDF_MAC_ADDR_SIZE))
+			return QDF_STATUS_SUCCESS;
+	}
+	if (g_inj_tx_vdev.target_peer_count >= WMA_INJ_PEER_TABLE_SIZE)
+		return QDF_STATUS_E_RESOURCES;
+
+	qdf_mem_zero(&pcreate, sizeof(pcreate));
+	pcreate.peer_addr = peer_mac;
+	pcreate.peer_type = WMI_PEER_TYPE_DEFAULT;
+	pcreate.vdev_id = g_inj_tx_vdev.vdev_id;
+	status = wmi_unified_peer_create_send(wma->wmi_handle, &pcreate);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		wma_warn("Injection target peer create failed: %d",
+			 status);
+		return status;
+	}
+	msleep(50);
+	wma_set_peer_param(wma, peer_mac, WMI_HOST_PEER_AUTHORIZE, 1,
+			   g_inj_tx_vdev.vdev_id);
+	qdf_mem_copy(g_inj_tx_vdev.target_peers[g_inj_tx_vdev.target_peer_count],
+		     peer_mac, QDF_MAC_ADDR_SIZE);
+	g_inj_tx_vdev.target_peer_count++;
+	wma_info("Injection target peer created: %pM on helper vdev %u",
+		 peer_mac, g_inj_tx_vdev.vdev_id);
+	return QDF_STATUS_SUCCESS;
+}
+
+/**
  * wma_injection_destroy_tx_vdev() - Tear down the hidden injection TX vdev
  * @wma: WMA handle
  *
@@ -411,6 +468,8 @@ err_stop:
  */
 static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 {
+	int i;
+
 	if (!g_inj_tx_vdev.created || !wma || !wma->wmi_handle)
 		return;
 
@@ -423,7 +482,13 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 	 * pending DELETE and firmware asserts.
 	 */
 
-	/* 1. PEER_DELETE */
+	/* 1. PEER_DELETE (unicast target peers + self peer) */
+	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
+		wmi_unified_peer_delete_send(wma->wmi_handle,
+					     g_inj_tx_vdev.target_peers[i],
+					     g_inj_tx_vdev.vdev_id);
+		msleep(20);
+	}
 	wmi_unified_peer_delete_send(wma->wmi_handle,
 				     g_inj_tx_vdev.mac_addr,
 				     g_inj_tx_vdev.vdev_id);
@@ -1579,6 +1644,19 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 				 g_inj_tx_vdev.vdev_id, vdev_id);
 			inject_monitor_no_legacy_logged = true;
 		}
+	}
+
+	/*
+	 * Unicast mgmt frames: firmware needs a peer object for the
+	 * destination address on the helper vdev or the deauth/disassoc
+	 * mgmt-TX path silently drops the frame.  Materialize it first.
+	 */
+	if (monitor_vdev && !is_bcast_da && req->frame_len >= 10) {
+		status = wma_injection_ensure_target_peer(wma_handle,
+							  &req->frame_data[4]);
+		if (QDF_IS_STATUS_ERROR(status))
+			wma_warn("Injection target peer ensure failed: %d (continuing)",
+				 status);
 	}
 
 	/* Attempt WMI management TX path. */
