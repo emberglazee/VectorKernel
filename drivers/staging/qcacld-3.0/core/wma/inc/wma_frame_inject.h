@@ -154,6 +154,12 @@ QDF_STATUS wma_deinit_injection_queue(tp_wma_handle wma_handle);
 void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle);
 
 /**
+ * wma_injection_resume() - clear injection stop state on a new monitor
+ *                          session (called when monitor vdev comes up)
+ */
+void wma_injection_resume(void);
+
+/**
  * wma_injection_channel_change_begin() - quiesce injection before channel change
  * @monitor_vdev_id: monitor vdev whose channel is changing
  * @chanfreq: new channel frequency in MHz
@@ -355,6 +361,10 @@ static inline QDF_STATUS wma_deinit_injection_queue(tp_wma_handle wma_handle)
 }
 
 static inline void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
+{
+}
+
+static inline void wma_injection_resume(void)
 {
 }
 

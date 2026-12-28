@@ -19362,6 +19362,7 @@ void hdd_sme_monitor_mode_callback(uint8_t vdev_id)
 
 	hdd_debug("monitor mode vdev up completed");
 	adapter->monitor_mode_vdev_up_in_progress = false;
+	wma_injection_resume();
 }
 
 QDF_STATUS hdd_monitor_mode_qdf_create_event(struct hdd_adapter *adapter,
