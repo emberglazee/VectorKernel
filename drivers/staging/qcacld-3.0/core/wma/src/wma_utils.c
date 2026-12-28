@@ -4541,7 +4541,17 @@ QDF_STATUS wma_mon_mlme_vdev_stop_send(struct vdev_mlme_obj *vdev_mlme,
 	}
 	vdev_id = wlan_vdev_get_id(vdev_mlme->vdev);
 
-	status = wma_send_vdev_stop_to_fw(wma, vdev_id);
+	/*
+	 * Monitor teardown is explicitly stop -> down -> delete without
+	 * waiting for a VDEV_STOP response.  Do not arm the vdev-mgr
+	 * response timer (vdev_mgr_stop_send): the immediate VDEV_DELETE
+	 * starts while STOP_RESPONSE_BIT is pending and trips the
+	 * one-command-at-a-time QDF_ASSERT in
+	 * target_if_vdev_mgr_rsp_timer_start() on every con_mode 0 stop of
+	 * a channel-changed monitor vdev.  Issue the stop directly; the
+	 * monitor path does not consume its response.
+	 */
+	status = wmi_unified_vdev_stop_send(wma->wmi_handle, vdev_id);
 
 	if (QDF_IS_STATUS_ERROR(status))
 		wma_err("Failed to send vdev stop cmd: vdev %d", vdev_id);
