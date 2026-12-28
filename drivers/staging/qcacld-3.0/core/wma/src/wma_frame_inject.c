@@ -43,6 +43,7 @@
 #include "cdp_txrx_cmn.h"
 #include <linux/jiffies.h>
 #include <wlan_vdev_mgr_tgt_if_tx_defs.h>
+#include "wmi_unified_api.h"
 #if defined(CONFIG_HL_SUPPORT)
 #include "wlan_tgt_def_config_hl.h"
 #else
@@ -95,7 +96,7 @@ static inline void wma_injection_unmap_tx_buf(qdf_nbuf_t buf)
 /*
  * Maximum number of in-flight (submitted but uncomplemented) nbufs before
  * we start rejecting new enqueue requests.  Keeps DMA-mapped memory bounded
- * when firmware silently drops completions for the helper STA vdev.
+ * when firmware silently drops completions for the helper AP vdev.
  */
 #define WMA_INJECTION_INFLIGHT_HIGH        200
 
@@ -210,6 +211,7 @@ static struct wma_injection_debug_info
 
 struct wma_injection_tx_vdev {
 	bool created;
+	bool stopped;       /* AP helper stopped but vdev kept in FW across hops/stops */
 	uint8_t vdev_id;
 	uint8_t monitor_vdev_id;
 	uint32_t chanfreq;
@@ -260,6 +262,56 @@ static void wma_injection_reset_session_state(void)
 	 */
 }
 
+/*
+ * Minimal beacon template for the hidden AP helper vdev.  Firmware's
+ * beacon-TX-offload path asserts in _wlan_beacon_tx_offload_handle_beacon
+ * for an AP vdev started without a beacon template; sending this tiny
+ * template before VDEV_START lets the AP vdev start cleanly on this FW.
+ * AP vdevs (unlike the old STA helper) support multiple target peers and
+ * clean PEER_DELETE / VDEV_STOP / VDEV_DELETE teardown.
+ */
+static void wma_injection_send_min_bcn(tp_wma_handle wma, uint8_t vid,
+				       const uint8_t *mac, uint32_t chanfreq)
+{
+	uint8_t bcn[128];
+	struct beacon_tmpl_params bp;
+	int off = 36;
+	uint32_t tim_off;
+
+	qdf_mem_zero(bcn, sizeof(bcn));
+	bcn[0] = 0x80; /* beacon */
+	qdf_mem_set(bcn + 4, 6, 0xff);
+	qdf_mem_copy(bcn + 10, mac, QDF_MAC_ADDR_SIZE);
+	qdf_mem_copy(bcn + 16, mac, QDF_MAC_ADDR_SIZE);
+	bcn[32] = 100; /* beacon interval 100 TU */
+	bcn[34] = 0x01; /* ESS capability */
+
+	/* SSID "inj" */
+	bcn[off++] = 0; bcn[off++] = 3;
+	bcn[off++] = 'i'; bcn[off++] = 'n'; bcn[off++] = 'j';
+	/* Supported rates */
+	bcn[off++] = 1; bcn[off++] = 4;
+	bcn[off++] = 0x82; bcn[off++] = 0x84;
+	bcn[off++] = 0x8b; bcn[off++] = 0x96;
+	/* TIM IE */
+	tim_off = off;
+	bcn[off++] = 5; bcn[off++] = 4; bcn[off++] = 0; bcn[off++] = 2;
+	bcn[off++] = 0; bcn[off++] = 0;
+	/* DS parameter IE */
+	bcn[off++] = 3; bcn[off++] = 1;
+	bcn[off++] = (uint8_t)((chanfreq == 2484) ? 14 :
+			       ((chanfreq < 4000) ? (chanfreq - 2407) / 5 :
+				(chanfreq - 5000) / 5));
+
+	qdf_mem_zero(&bp, sizeof(bp));
+	bp.vdev_id = vid;
+	bp.tim_ie_offset = tim_off;
+	bp.tmpl_len = off;
+	bp.tmpl_len_aligned = (off + 3) & ~3;
+	bp.frm = bcn;
+	wmi_unified_beacon_tmpl_send_cmd(wma->wmi_handle, &bp);
+}
+
 /**
  * wma_injection_ensure_tx_vdev() - Ensure hidden AP vdev exists for TX
  * @wma: WMA handle
@@ -290,15 +342,52 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 		return QDF_STATUS_E_AGAIN;
 
 	if (g_inj_tx_vdev.created) {
-		if (g_inj_tx_vdev.chanfreq == chanfreq)
+		struct vdev_start_params rs;
+
+		if (!g_inj_tx_vdev.stopped &&
+		    g_inj_tx_vdev.chanfreq == chanfreq)
 			return QDF_STATUS_SUCCESS;
-		/* Wait for in-flight WMI completions before tearing down. */
+
+		/*
+		 * Reuse the AP helper vdev across channel hops / monitor
+		 * stops: deleting an AP helper vdev and creating another
+		 * asserts the WLAN root PD on this FW.  Just stop (if still
+		 * running) and VDEV_START it on the requested channel; the
+		 * self/target peers persist.
+		 */
 		for (i = 0; i < 50 &&
 			    qdf_atomic_read(&g_wma_injection_ctx.inflight_count);
 		     i++)
 			msleep(10);
-		/* Channel changed – tear down and recreate */
-		wma_injection_destroy_tx_vdev(wma);
+		if (!g_inj_tx_vdev.stopped) {
+			wmi_unified_vdev_stop_send(wma->wmi_handle,
+						   g_inj_tx_vdev.vdev_id);
+			msleep(150);
+		}
+		qdf_mem_zero(&rs, sizeof(rs));
+		rs.vdev_id = g_inj_tx_vdev.vdev_id;
+		rs.channel.mhz = chanfreq;
+		rs.channel.cfreq1 = chanfreq;
+		rs.channel.cfreq2 = 0;
+		rs.channel.phy_mode = (chanfreq < 4000) ? 1 : 0;
+		rs.channel.maxregpower = 20;
+		rs.channel.maxpower = 20;
+		rs.beacon_interval = 100;
+		rs.dtim_period = 2;
+		rs.ssid.length = 3;
+		qdf_mem_copy(rs.ssid.ssid, "inj", 3);
+		if (QDF_IS_STATUS_ERROR(
+			    wmi_unified_vdev_start_send(wma->wmi_handle, &rs))) {
+			wma_err("Injection AP helper restart failed on %u MHz",
+				chanfreq);
+			return QDF_STATUS_E_FAILURE;
+		}
+		msleep(150);
+		g_inj_tx_vdev.chanfreq = chanfreq;
+		g_inj_tx_vdev.stopped = false;
+		wma_info("Injection AP helper moved to %u MHz (vdev %u)",
+			 chanfreq, g_inj_tx_vdev.vdev_id);
+		return QDF_STATUS_SUCCESS;
 	}
 
 	/*
@@ -339,16 +428,17 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	qdf_mem_copy(inj_mac, mon_mac, QDF_MAC_ADDR_SIZE);
 	inj_mac[0] |= 0x02; /* locally-administered */
 
-	/* ---------- 1. VDEV CREATE (STA type) ---------- */
+	/* ---------- 1. VDEV CREATE (AP type + minimal beacon template) ---------- */
 	/*
-	 * Use STA, not AP.  AP vdevs trigger firmware beacon-TX-offload
-	 * which crashes at _wlan_beacon_tx_offload_handle_beacon because
-	 * no beacon template exists.  STA vdevs reach the same peer-lookup
-	 * → WAL-TX path in the firmware mgmt TX handler without beacons.
+	 * AP vdevs need a beacon template or firmware beacon-TX-offload
+	 * asserts at _wlan_beacon_tx_offload_handle_beacon; the minimal
+	 * template sent below fixes that.  AP gives us a real multi-peer
+	 * peer table (STA helper vdevs assert the root PD when a peer or
+	 * vdev is torn down with >1 target peers).
 	 */
 	qdf_mem_zero(&vcreate, sizeof(vcreate));
 	vcreate.vdev_id = vid;
-	vcreate.type    = WMI_VDEV_TYPE_STA;
+	vcreate.type    = WMI_VDEV_TYPE_AP;
 	vcreate.subtype = 0;
 	vcreate.nss_2g  = 1;
 	vcreate.nss_5g  = 1;
@@ -367,6 +457,8 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	 */
 	msleep(150);
 
+	wma_injection_send_min_bcn(wma, vid, inj_mac, chanfreq);
+
 	/* ---------- 2. VDEV START (20 MHz basic mode) ---------- */
 	qdf_mem_zero(&vstart, sizeof(vstart));
 	vstart.vdev_id            = vid;
@@ -377,8 +469,10 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	vstart.channel.phy_mode   = (chanfreq < 4000) ? 1 : 0;
 	vstart.channel.maxregpower = 20;
 	vstart.channel.maxpower    = 20;
-	vstart.beacon_interval    = 0;
-	vstart.dtim_period        = 0;
+	vstart.beacon_interval    = 100;
+	vstart.dtim_period        = 2;
+	vstart.ssid.length        = 3;
+	qdf_mem_copy(vstart.ssid.ssid, "inj", 3);
 
 	status = wmi_unified_vdev_start_send(wma->wmi_handle, &vstart);
 	if (QDF_IS_STATUS_ERROR(status)) {
@@ -401,19 +495,19 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	msleep(100);
 
 	/*
-	 * Skip VDEV_UP.  For STA vdevs, firmware's wlan_vdev_up
-	 * asserts unless a BSS peer (the AP) exists — we only have
-	 * a self-peer.  The mgmt TX handler only needs the vdev in
-	 * STARTED state with a valid peer at vdev+0xc.
+	 * Skip VDEV_UP.  The firmware mgmt TX handler only needs the
+	 * helper vdev in STARTED state with a valid self peer; bringing
+	 * it up would start full BSS/beacon handling we do not need.
 	 */
 
 	g_inj_tx_vdev.created          = true;
+	g_inj_tx_vdev.stopped          = false;
 	g_inj_tx_vdev.vdev_id          = vid;
 	g_inj_tx_vdev.monitor_vdev_id  = mon_vdev_id;
 	g_inj_tx_vdev.chanfreq         = chanfreq;
 	qdf_mem_copy(g_inj_tx_vdev.mac_addr, inj_mac, QDF_MAC_ADDR_SIZE);
 
-	wma_info("Injection TX helper vdev created: vdev_id=%u mac=%pM freq=%u type=STA",
+	wma_info("Injection TX helper vdev created: vdev_id=%u mac=%pM freq=%u type=AP",
 		 vid, inj_mac, chanfreq);
 	return QDF_STATUS_SUCCESS;
 
@@ -452,21 +546,26 @@ static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
 			return QDF_STATUS_SUCCESS;
 	}
 	/*
-	 * The STA helper vdev tolerates only ONE extra target peer: with two
-	 * target peers present the first PEER_DELETE asserts the WLAN root PD
-	 * (verified 2026-12-28; dmesg crash landed 0.7 ms after the delete
-	 * command, before VDEV_STOP/DELETE).  Keep a single dynamic slot and
-	 * rotate it when the unicast destination changes.
+	 * AP helper vdev supports a real peer table (STA helper vdevs
+	 * assert the root PD when a peer/vdev is torn down with >1 target
+	 * peers).  Cache up to WMA_INJ_PEER_TABLE_SIZE unicast destinations;
+	 * if full, evict the oldest slot (AP PEER_DELETE is safe) and
+	 * reuse it.
 	 */
-	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
-		wma_info("Injection target peer rotate: delete %pM",
-			 g_inj_tx_vdev.target_peers[i]);
+	if (g_inj_tx_vdev.target_peer_count >= WMA_INJ_PEER_TABLE_SIZE) {
+		wma_info("Injection target peer table full (%u), evicting %pM",
+			 g_inj_tx_vdev.target_peer_count,
+			 g_inj_tx_vdev.target_peers[0]);
 		wmi_unified_peer_delete_send(wma->wmi_handle,
-					     g_inj_tx_vdev.target_peers[i],
+					     g_inj_tx_vdev.target_peers[0],
 					     g_inj_tx_vdev.vdev_id);
 		msleep(200);
+		for (i = 1; i < g_inj_tx_vdev.target_peer_count; i++)
+			qdf_mem_copy(g_inj_tx_vdev.target_peers[i - 1],
+				     g_inj_tx_vdev.target_peers[i],
+				     QDF_MAC_ADDR_SIZE);
+		g_inj_tx_vdev.target_peer_count--;
 	}
-	g_inj_tx_vdev.target_peer_count = 0;
 
 	qdf_mem_zero(&pcreate, sizeof(pcreate));
 	pcreate.peer_addr = peer_mac;
@@ -485,10 +584,12 @@ static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
 	wma_set_peer_param(wma, peer_mac, WMI_HOST_PEER_AUTHORIZE, 1,
 			   g_inj_tx_vdev.vdev_id);
 	msleep(50);
-	qdf_mem_copy(g_inj_tx_vdev.target_peers[0], peer_mac, QDF_MAC_ADDR_SIZE);
-	g_inj_tx_vdev.target_peer_count = 1;
-	wma_info("Injection target peer created: %pM on helper vdev %u",
-		 peer_mac, g_inj_tx_vdev.vdev_id);
+	qdf_mem_copy(g_inj_tx_vdev.target_peers[g_inj_tx_vdev.target_peer_count],
+		     peer_mac, QDF_MAC_ADDR_SIZE);
+	g_inj_tx_vdev.target_peer_count++;
+	wma_info("Injection target peer created: %pM on helper vdev %u (slot %u)",
+		 peer_mac, g_inj_tx_vdev.vdev_id,
+		 g_inj_tx_vdev.target_peer_count - 1);
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -503,8 +604,12 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 {
 	int i;
 
-	if (!g_inj_tx_vdev.created || !wma || !wma->wmi_handle)
+	if (!g_inj_tx_vdev.created)
 		return;
+	if (!wma || !wma->wmi_handle) {
+		qdf_mem_zero(&g_inj_tx_vdev, sizeof(g_inj_tx_vdev));
+		return;
+	}
 
 	/*
 	 * Proper teardown order (reverse of create):
@@ -515,7 +620,7 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 	 * pending DELETE and firmware asserts.
 	 */
 
-	/* 1. PEER_DELETE (single target peer + self peer).
+	/* 1. PEER_DELETE (all cached target peers + self peer).
 	 * Waits are deliberate: firmware processes these asynchronously and
 	 * asserts if the next command / VDEV_STOP arrives too early. */
 	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
@@ -545,18 +650,17 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 }
 
 /**
- * wma_injection_pre_stop_cleanup() - Destroy injection helper vdev before
+ * wma_injection_pre_stop_cleanup() - Quiesce injection helper before
  *                                     monitor mode stop
  * @wma_handle: WMA handle
  *
  * Must be called while WMI is still alive, BEFORE the driver sends
- * VDEV_STOP / VDEV_DELETE for the monitor vdev.  The firmware asserts
- * in dispatch_wlan_pdev_cmds if an orphaned STA helper vdev is still
- * present when the monitor vdev is torn down.
- *
- * Proper teardown order (reverse of create):
- *   PEER_DELETE → VDEV_STOP → VDEV_DELETE
- * with msleep() gaps so the firmware can process each command.
+ * VDEV_STOP / VDEV_DELETE for the monitor vdev.  Sets ctx->stopping so
+ * concurrent injection cannot create/restart the helper, waits in-flight,
+ * then VDEV_STOPs the hidden AP helper and KEEPS the vdev + peers: on
+ * this FW deleting an AP helper and creating another one later asserts
+ * the WLAN root PD.  The next monitor session restarts the same vdev on
+ * its channel (or wma_deinit_injection_queue destroys it at unload).
  */
 void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 {
@@ -575,16 +679,16 @@ void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 	}
 
 	/*
-	 * Stop accepting new injection frames BEFORE checking/tearing down
-	 * the helper.  Without this, a frame queued concurrently with
-	 * con_mode 0 could recreate the helper between pre-stop cleanup and
-	 * monitor vdev teardown, leaving an orphaned helper vdev that the
-	 * firmware asserts on.
+	 * Stop accepting new injection frames BEFORE touching the helper.
+	 * Without this, a frame queued concurrently with con_mode 0 could
+	 * create/restart the helper between pre-stop cleanup and monitor
+	 * vdev teardown, leaving an orphaned helper vdev that the firmware
+	 * asserts on.
 	 */
 	qdf_mutex_acquire(&ctx->tx_lock);
 	ctx->stopping = true;
 
-	if (!g_inj_tx_vdev.created) {
+	if (!g_inj_tx_vdev.created || g_inj_tx_vdev.stopped) {
 		qdf_mutex_release(&ctx->tx_lock);
 		wma_flush_injection_queue(wma_handle);
 		return;
@@ -599,19 +703,24 @@ void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 		return;
 	}
 
-	wma_info("Pre-stop cleanup: destroying injection helper vdev_id=%u",
+	wma_info("Pre-stop cleanup: stopping injection helper vdev_id=%u (vdev kept for reuse)",
 		 g_inj_tx_vdev.vdev_id);
 
 	/*
-	 * Reuse the canonical teardown: it also deletes any unicast target
-	 * peer.  Wait for in-flight TX completions while holding tx_lock so
-	 * the send path cannot race (send holds tx_lock through helper setup
-	 * and WMI submission, and checks ctx->stopping under the lock).
+	 * Do NOT delete the AP helper vdev here: deleting an AP helper and
+	 * creating another one later asserts the WLAN root PD.  Stop it and
+	 * keep the vdev + peer entries; the next monitor session restarts
+	 * the same vdev on its channel via wma_injection_ensure_tx_vdev().
+	 * Wait for in-flight TX completions under tx_lock so the send path
+	 * cannot race.
 	 */
 	for (retries = 0; retries < 50 &&
 			    qdf_atomic_read(&ctx->inflight_count); retries++)
 		msleep(10);
-	wma_injection_destroy_tx_vdev(wma_handle);
+	wmi_unified_vdev_stop_send(wma_handle->wmi_handle,
+				   g_inj_tx_vdev.vdev_id);
+	msleep(150);
+	g_inj_tx_vdev.stopped = true;
 	qdf_mutex_release(&ctx->tx_lock);
 
 	/* Drop any frames that queued just before stopping was set. */
@@ -1066,7 +1175,7 @@ static void wma_process_injection_queue_delayed_work(void *context)
  * @context: Unused
  *
  * The firmware never sends TX-completion events for frames sent on the hidden
- * STA helper vdev because the per-vdev completion callback pointer is NULL in
+ * AP helper vdev because the per-vdev completion callback pointer is NULL in
  * FW context (see wal_local_frame_mgmt_tx_completion / FUN_b013dd78).  Left
  * unchecked the DMA-mapped nbufs accumulate, eventually triggering an SMMU
  * translation fault and a firmware crash.
@@ -1581,7 +1690,8 @@ QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
 		qdf_mutex_release(&ctx->tx_lock);
 		return QDF_STATUS_SUCCESS;
 	}
-	if (g_inj_tx_vdev.monitor_vdev_id == monitor_vdev_id &&
+	if (!g_inj_tx_vdev.stopped &&
+	    g_inj_tx_vdev.monitor_vdev_id == monitor_vdev_id &&
 	    g_inj_tx_vdev.chanfreq == chanfreq) {
 		qdf_mutex_release(&ctx->tx_lock);
 		return QDF_STATUS_SUCCESS;
@@ -1605,11 +1715,16 @@ QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
 			 qdf_atomic_read(&ctx->inflight_count));
 
 	old_freq = g_inj_tx_vdev.chanfreq;
-	wma_injection_destroy_tx_vdev(wma);
+	if (!g_inj_tx_vdev.stopped) {
+		wmi_unified_vdev_stop_send(wma->wmi_handle,
+					   g_inj_tx_vdev.vdev_id);
+		msleep(150);
+		g_inj_tx_vdev.stopped = true;
+	}
 	qdf_mutex_release(&ctx->tx_lock);
 
-	wma_info("Injection helper released before monitor channel change (%u -> %u MHz)",
-		 old_freq, chanfreq);
+	wma_info("Injection AP helper stopped before monitor channel change (%u -> %u MHz), vdev %u kept",
+		 old_freq, chanfreq, g_inj_tx_vdev.vdev_id);
 	return QDF_STATUS_SUCCESS;
 }
 
