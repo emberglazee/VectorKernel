@@ -262,12 +262,17 @@ static void wma_injection_reset_session_state(void)
 }
 
 /*
- * Minimal beacon template for the hidden AP helper vdev.  Firmware's
+ * Minimal silent beacon template for the hidden AP helper vdev.  Firmware's
  * beacon-TX-offload path asserts in _wlan_beacon_tx_offload_handle_beacon
  * for an AP vdev started without a beacon template; sending this tiny
  * template before VDEV_START lets the AP vdev start cleanly on this FW.
+ * Beacon interval 0 + zero-length (hidden) SSID: firmware accepts this
+ * and transmits NO beacons from the helper (verified by host capture:
+ * zero non-AP beacons over multi-second monitor runs), so the helper is
+ * air-silent while still usable for mgmt TX.  Do not set interval=100
+ * here: that leaked ~10 beacons/s with SSID "inj" onto the channel.
  * AP vdevs (unlike the old STA helper) support multiple target peers and
- * clean PEER_DELETE / VDEV_STOP / VDEV_DELETE teardown.
+ * clean VDEV_STOP / VDEV_DOWN / PEER_DELETE / VDEV_DELETE teardown.
  */
 static void wma_injection_send_min_bcn(tp_wma_handle wma, uint8_t vid,
 				       const uint8_t *mac, uint32_t chanfreq)
@@ -282,12 +287,12 @@ static void wma_injection_send_min_bcn(tp_wma_handle wma, uint8_t vid,
 	qdf_mem_set(bcn + 4, 6, 0xff);
 	qdf_mem_copy(bcn + 10, mac, QDF_MAC_ADDR_SIZE);
 	qdf_mem_copy(bcn + 16, mac, QDF_MAC_ADDR_SIZE);
-	bcn[32] = 100; /* beacon interval 100 TU */
+	bcn[32] = 0; /* beacon interval 0 -> firmware sends no beacons */
+	bcn[33] = 0;
 	bcn[34] = 0x01; /* ESS capability */
 
-	/* SSID "inj" */
-	bcn[off++] = 0; bcn[off++] = 3;
-	bcn[off++] = 'i'; bcn[off++] = 'n'; bcn[off++] = 'j';
+	/* Hidden zero-length SSID IE */
+	bcn[off++] = 0; bcn[off++] = 0;
 	/* Supported rates */
 	bcn[off++] = 1; bcn[off++] = 4;
 	bcn[off++] = 0x82; bcn[off++] = 0x84;
@@ -431,10 +436,8 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	vstart.channel.phy_mode   = (chanfreq < 4000) ? 1 : 0;
 	vstart.channel.maxregpower = 20;
 	vstart.channel.maxpower    = 20;
-	vstart.beacon_interval    = 100;
+	vstart.beacon_interval    = 0; /* silent helper: no beacon TX */
 	vstart.dtim_period        = 2;
-	vstart.ssid.length        = 3;
-	qdf_mem_copy(vstart.ssid.ssid, "inj", 3);
 
 	status = wmi_unified_vdev_start_send(wma->wmi_handle, &vstart);
 	if (QDF_IS_STATUS_ERROR(status)) {
