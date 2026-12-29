@@ -86,14 +86,28 @@ static inline void wma_injection_unmap_tx_buf(qdf_nbuf_t buf)
 #define WMA_FRAME_INJECT_QUEUE_TIMEOUT_MS  100
 
 /* Reaper timer interval: how often we scan for stale in-flight nbufs (ms) */
-#define WMA_INJECTION_REAPER_INTERVAL_MS   3000
+#define WMA_INJECTION_REAPER_INTERVAL_MS   200
 
 /*
- * Maximum age (in microseconds, QDF log-timestamp units) before an
- * in-flight nbuf is considered abandoned by firmware and reaped.
- * 2 seconds is generous — normal completions arrive in < 50 ms.
+ * Maximum age (in microseconds) before an in-flight nbuf is reaped.
+ * Unicast frames normally complete in <50 ms (including COMPLETE_NO_ACK);
+ * 2 s stays as the conservative fallback for a lost completion.
  */
 #define WMA_INJECTION_NBUF_TIMEOUT_US      2000000ULL
+
+/*
+ * Group/broadcast frames never produce a WMI completion on this FW.
+ * They are transmitted once (no ACK/retry) so a short lifetime is enough;
+ * the reaper runs every 200 ms and frees them on the next pass.
+ */
+#define WMA_INJECTION_BCAST_NBUF_TIMEOUT_US 250000ULL
+
+/*
+ * Short grace before tearing the helper down when only no-completion
+ * (broadcast/group) frames remain in flight.  Their completions never
+ * arrive, so waiting the full 500 ms unicast fallback only adds latency.
+ */
+#define WMA_INJECTION_NOACK_DRAIN_MS        100
 
 /*
  * Maximum number of in-flight (submitted but uncomplemented) nbufs before
@@ -136,6 +150,7 @@ struct wma_injection_queue_ctx {
 	struct qdf_delayed_work delayed_work;
 	struct qdf_delayed_work reaper_work; /* periodic stale-nbuf reaper */
 	qdf_atomic_t inflight_count; /* nbufs submitted to FW, not yet completed */
+	qdf_atomic_t inflight_comp_count; /* unicast nbufs awaiting completion */
 	struct wma_injection_queue_stats stats;
 	bool is_initialized;
 	qdf_mutex_t tx_lock; /* serializes helper vdev setup/teardown */
@@ -303,19 +318,25 @@ int wma_injection_evt_peer_delete_resp(uint8_t vdev_id, const uint8_t *mac)
 	return handled ? 1 : 0;
 }
 
-static void wma_injection_inflight_dec(struct wma_injection_queue_ctx *ctx)
+static void wma_injection_inflight_dec(struct wma_injection_queue_ctx *ctx,
+				       bool no_comp)
 {
 	qdf_atomic_dec(&ctx->inflight_count);
-	if (!qdf_atomic_read(&ctx->inflight_count))
-		wake_up_all(&ctx->inflight_wq);
+	if (!no_comp) {
+		qdf_atomic_dec(&ctx->inflight_comp_count);
+		if (!qdf_atomic_read(&ctx->inflight_comp_count))
+			wake_up_all(&ctx->inflight_wq);
+	}
 }
 
 static void wma_injection_wait_inflight(struct wma_injection_queue_ctx *ctx,
 					unsigned long timeout_ms)
 {
 	wait_event_timeout(ctx->inflight_wq,
-			   !qdf_atomic_read(&ctx->inflight_count),
+			   !qdf_atomic_read(&ctx->inflight_comp_count),
 			   msecs_to_jiffies(timeout_ms));
+	if (qdf_atomic_read(&ctx->inflight_count))
+		msleep(WMA_INJECTION_NOACK_DRAIN_MS);
 }
 
 /*
@@ -348,6 +369,7 @@ struct wma_injection_debug_info {
 	uint8_t addr2[QDF_MAC_ADDR_SIZE];
 	uint8_t addr3[QDF_MAC_ADDR_SIZE];
 	qdf_nbuf_t tx_buf; /* nbuf passed to WMI; must be unmapped+freed on completion */
+	bool no_comp; /* broadcast/group frame: FW never sends a completion */
 	uint64_t submit_ts; /* log-timestamp when submitted to FW */
 };
 
@@ -638,7 +660,7 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 		wma_err("Injection TX vdev peer create failed: %d", status);
 		goto err_stop;
 	}
-	msleep(100);
+	/* WMI commands are ordered; peer_create has no confirm event on this FW. */
 
 	/*
 	 * Skip VDEV_UP.  The firmware mgmt TX handler only needs the
@@ -727,13 +749,9 @@ static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
 			 status);
 		return status;
 	}
-	/* Firmware processes peer create asynchronously; a short wait proved
-	 * marginal on 2.4 GHz (unicast deauth dropped until the peer became
-	 * usable) — wait before authorize and again before TX. */
-	msleep(150);
+	/* WMI commands are ordered; create -> authorize -> mgmt TX sequentially. */
 	wma_set_peer_param(wma, peer_mac, WMI_HOST_PEER_AUTHORIZE, 1,
 			   g_inj_tx_vdev.vdev_id);
-	msleep(50);
 	qdf_mem_copy(g_inj_tx_vdev.target_peers[g_inj_tx_vdev.target_peer_count],
 		     peer_mac, QDF_MAC_ADDR_SIZE);
 	g_inj_tx_vdev.target_peer_count++;
@@ -919,7 +937,8 @@ wma_injection_debug_cache_update(uint32_t desc_id,
 				 struct inject_frame_req *req,
 				 uint8_t fc_type,
 				 uint8_t fc_subtype,
-				 uint16_t chanfreq)
+				 uint16_t chanfreq,
+				 bool no_comp)
 {
 	struct wma_injection_debug_info *entry;
 	uint32_t slot;
@@ -940,7 +959,8 @@ wma_injection_debug_cache_update(uint32_t desc_id,
 		wma_injection_unmap_tx_buf(entry->tx_buf);
 		qdf_nbuf_free(entry->tx_buf);
 		entry->tx_buf = NULL;
-		wma_injection_inflight_dec(&g_wma_injection_ctx);
+		wma_injection_inflight_dec(&g_wma_injection_ctx,
+					   entry->no_comp);
 	}
 
 	entry->valid = false;
@@ -950,6 +970,7 @@ wma_injection_debug_cache_update(uint32_t desc_id,
 	entry->fc_type = fc_type;
 	entry->fc_subtype = fc_subtype;
 	entry->tx_buf = NULL;
+	entry->no_comp = no_comp;
 	entry->submit_ts = qdf_get_log_timestamp();
 	qdf_mem_zero(entry->addr1, sizeof(entry->addr1));
 	qdf_mem_zero(entry->addr2, sizeof(entry->addr2));
@@ -1377,7 +1398,8 @@ static void wma_injection_reaper_work_cb(void *context)
 		 */
 		age_us = qdf_log_timestamp_to_usecs(now_ts - e->submit_ts);
 
-		if (age_us < WMA_INJECTION_NBUF_TIMEOUT_US)
+		if (age_us < (e->no_comp ? WMA_INJECTION_BCAST_NBUF_TIMEOUT_US :
+					   WMA_INJECTION_NBUF_TIMEOUT_US))
 			continue;
 
 		wma_debug("Reaper: freeing stale desc_id=%u age=%llu us fc=0x%02x/0x%02x",
@@ -1387,7 +1409,7 @@ static void wma_injection_reaper_work_cb(void *context)
 		qdf_nbuf_free(e->tx_buf);
 		e->tx_buf = NULL;
 		e->valid = false;
-		wma_injection_inflight_dec(&g_wma_injection_ctx);
+		wma_injection_inflight_dec(&g_wma_injection_ctx, e->no_comp);
 		reaped++;
 	}
 
@@ -1454,6 +1476,7 @@ QDF_STATUS wma_init_injection_queue(tp_wma_handle wma_handle)
 	ctx->max_queue_size = WMA_FRAME_INJECT_MAX_QUEUE_SIZE;
 	qdf_mem_zero(&ctx->stats, sizeof(ctx->stats));
 	qdf_atomic_init(&ctx->inflight_count);
+	qdf_atomic_init(&ctx->inflight_comp_count);
 	qdf_mutex_create(&ctx->tx_lock);
 	ctx->cc_paused = false;
 	ctx->stopping = false;
@@ -1936,6 +1959,8 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	uint8_t fc_type = 0;
 	uint8_t fc_subtype = 0;
 	bool is_bcast_da = false;
+	bool is_group_da = false;
+	bool no_comp;
 	bool wmi_mgmt_service;
 	bool wmi_tx_attempted = false;
 	bool wmi_tx_ok = false;
@@ -1993,10 +2018,12 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	if (req->frame_len >= 10) {
 		uint8_t *da = &req->frame_data[4];
 
+		is_group_da = (da[0] & 0x01) != 0;
 		if (da[0] == 0xff && da[1] == 0xff && da[2] == 0xff &&
 		    da[3] == 0xff && da[4] == 0xff && da[5] == 0xff)
 			is_bcast_da = true;
 	}
+	no_comp = is_group_da;
 
 	qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
 	if (!qdf_ctx) {
@@ -2080,7 +2107,7 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	mgmt_params.tx_params_valid = false; /* Use default TX parameters */
 	mgmt_params.use_6mbps = 0; /* Use rate from injection request if specified */
 	wma_injection_debug_cache_update(mgmt_params.desc_id, req, fc_type,
-					 fc_subtype, mgmt_params.chanfreq);
+					 fc_subtype, mgmt_params.chanfreq, no_comp);
 
 	/* Set transmission rate if specified in injection request */
 	if (req->tx_rate != 0) {
@@ -2206,7 +2233,9 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 			}
 		}
 		qdf_atomic_inc(&g_wma_injection_ctx.inflight_count);
-		if (monitor_vdev && !is_bcast_da && tx_chanfreq) {
+		if (!no_comp)
+			qdf_atomic_inc(&g_wma_injection_ctx.inflight_comp_count);
+		if (monitor_vdev && !is_group_da && tx_chanfreq) {
 			unsigned long flags;
 
 			spin_lock_irqsave(&g_wma_injection_ctx.hold_lock, flags);
@@ -2344,7 +2373,8 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 			wma_injection_unmap_tx_buf(dbg_entry->tx_buf);
 			qdf_nbuf_free(dbg_entry->tx_buf);
 			dbg_entry->tx_buf = NULL;
-			wma_injection_inflight_dec(&g_wma_injection_ctx);
+			wma_injection_inflight_dec(&g_wma_injection_ctx,
+						   dbg_entry->no_comp);
 		}
 
 		dbg_entry->valid = false;
