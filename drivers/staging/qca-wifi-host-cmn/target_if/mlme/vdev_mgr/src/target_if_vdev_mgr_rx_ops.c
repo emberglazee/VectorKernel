@@ -22,6 +22,7 @@
  * This file provide definition for APIs registered through events received
  * from FW
  */
+#include <linux/printk.h>
 #include <target_if_vdev_mgr_rx_ops.h>
 #include <target_if_vdev_mgr_tx_ops.h>
 #include <wlan_vdev_mgr_tgt_if_rx_defs.h>
@@ -32,6 +33,12 @@
 #include <wlan_vdev_mlme_main.h>
 #include <wmi_unified_vdev_api.h>
 #include <target_if_psoc_wake_lock.h>
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+extern int wma_injection_evt_vdev_start_resp(uint8_t vdev_id, uint32_t status,
+					     uint32_t resp_type);
+extern int wma_injection_evt_vdev_stopped(uint8_t vdev_id);
+extern int wma_injection_evt_vdev_delete_resp(uint8_t vdev_id);
+#endif
 
 static inline
 void target_if_vdev_mgr_handle_recovery(struct wlan_objmgr_psoc *psoc,
@@ -281,6 +288,11 @@ static int target_if_vdev_mgr_start_response_handler(ol_scn_t scn,
 	}
 
 	vdev_id = vdev_start_resp.vdev_id;
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (wma_injection_evt_vdev_start_resp(vdev_id, vdev_start_resp.status,
+					      vdev_start_resp.resp_type))
+		return 0;
+#endif
 	vdev_rsp = rx_ops->psoc_get_vdev_response_timer_info(psoc, vdev_id);
 	if (!vdev_rsp) {
 		mlme_err("vdev response timer is null VDEV_%d PSOC_%d",
@@ -347,6 +359,10 @@ static int target_if_vdev_mgr_stop_response_handler(ol_scn_t scn,
 		mlme_err("WMI extract failed");
 		return -EINVAL;
 	}
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (wma_injection_evt_vdev_stopped(vdev_id))
+		return 0;
+#endif
 
 	vdev_rsp = rx_ops->psoc_get_vdev_response_timer_info(psoc, vdev_id);
 	if (!vdev_rsp) {
@@ -410,6 +426,10 @@ static int target_if_vdev_mgr_delete_response_handler(ol_scn_t scn,
 		return -EINVAL;
 	}
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (wma_injection_evt_vdev_delete_resp(vdev_del_resp.vdev_id))
+		return 0;
+#endif
 	vdev_rsp = rx_ops->psoc_get_vdev_response_timer_info(psoc,
 							 vdev_del_resp.vdev_id);
 	if (!vdev_rsp) {

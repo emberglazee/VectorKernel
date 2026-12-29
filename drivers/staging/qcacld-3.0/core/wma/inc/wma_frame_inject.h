@@ -120,6 +120,13 @@ struct wma_injection_queue_stats {
 
 #ifdef FEATURE_FRAME_INJECTION_SUPPORT
 
+/* Firmware event hooks for hidden injection helper (return 1 if consumed) */
+int wma_injection_evt_vdev_start_resp(uint8_t vdev_id, uint32_t status,
+				      uint32_t resp_type);
+int wma_injection_evt_vdev_stopped(uint8_t vdev_id);
+int wma_injection_evt_vdev_delete_resp(uint8_t vdev_id);
+int wma_injection_evt_peer_delete_resp(uint8_t vdev_id, const uint8_t *mac);
+
 /**
  * wma_init_injection_queue() - Initialize WMA injection queue
  * @wma_handle: WMA handle

@@ -24,6 +24,9 @@
  * injected 802.11 frames through the firmware interface.
  */
 
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/printk.h>
 #include "wma.h"
 #include "wma_frame_inject.h"
 #include "wlan_hdd_frame_inject.h"
@@ -143,12 +146,160 @@ struct wma_injection_queue_ctx {
 	uint8_t channel_hold_vdev_id;
 	uint32_t channel_hold_freq;
 	unsigned long channel_hold_until;
+	wait_queue_head_t evt_wq;
+	spinlock_t evt_lock;
+	uint8_t evt_vdev_id;
+	uint8_t evt_peer[QDF_MAC_ADDR_SIZE];
+	uint32_t evt_done;
+	uint32_t evt_status;
 };
+
+/* Events used to replace conservative helper setup/teardown msleeps */
+#define WMA_INJ_EVT_START_RESP	BIT(0)
+#define WMA_INJ_EVT_STOPPED	BIT(1)
+#define WMA_INJ_EVT_DELETE_RESP	BIT(2)
+#define WMA_INJ_EVT_PEER_DEL	BIT(3)
+#define WMA_INJ_EVT_VDEV_NONE	0xff
 
 /* Statistics structure is defined in wma_frame_inject.h */
 
 /* Global injection queue context */
 static struct wma_injection_queue_ctx g_wma_injection_ctx;
+
+static void wma_injection_evt_set_vdev(uint8_t vid)
+{
+	unsigned long flags;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	ctx->evt_vdev_id = vid;
+	ctx->evt_done = 0;
+	ctx->evt_status = 0;
+	qdf_mem_zero(ctx->evt_peer, QDF_MAC_ADDR_SIZE);
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+}
+
+static void wma_injection_evt_clear(void)
+{
+	unsigned long flags;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	ctx->evt_vdev_id = WMA_INJ_EVT_VDEV_NONE;
+	ctx->evt_done = 0;
+	ctx->evt_status = 0;
+	qdf_mem_zero(ctx->evt_peer, QDF_MAC_ADDR_SIZE);
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+}
+
+static void wma_injection_evt_arm(uint32_t bit, const uint8_t *peer)
+{
+	unsigned long flags;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	ctx->evt_done &= ~bit;
+	if (peer)
+		qdf_mem_copy(ctx->evt_peer, peer, QDF_MAC_ADDR_SIZE);
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+}
+
+static bool wma_injection_evt_wait(uint32_t bit, unsigned long timeout_ms,
+				   uint32_t *status_out)
+{
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+	unsigned long flags;
+	bool done;
+
+	wait_event_timeout(ctx->evt_wq,
+			   (READ_ONCE(ctx->evt_done) & bit) != 0,
+			   msecs_to_jiffies(timeout_ms));
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	done = (ctx->evt_done & bit) != 0;
+	if (done && status_out)
+		*status_out = ctx->evt_status;
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+	return done;
+}
+
+int wma_injection_evt_vdev_start_resp(uint8_t vdev_id, uint32_t status,
+				      uint32_t resp_type)
+{
+	unsigned long flags;
+	bool handled = false;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	if (!ctx->is_initialized)
+		return 0;
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	if (ctx->evt_vdev_id == vdev_id) {
+		ctx->evt_status = status;
+		ctx->evt_done |= WMA_INJ_EVT_START_RESP;
+		handled = true;
+	}
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+	if (handled)
+		wake_up_all(&ctx->evt_wq);
+	return handled ? 1 : 0;
+}
+
+int wma_injection_evt_vdev_stopped(uint8_t vdev_id)
+{
+	unsigned long flags;
+	bool handled = false;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	if (!ctx->is_initialized)
+		return 0;
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	if (ctx->evt_vdev_id == vdev_id) {
+		ctx->evt_done |= WMA_INJ_EVT_STOPPED;
+		handled = true;
+	}
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+	if (handled)
+		wake_up_all(&ctx->evt_wq);
+	return handled ? 1 : 0;
+}
+
+int wma_injection_evt_vdev_delete_resp(uint8_t vdev_id)
+{
+	unsigned long flags;
+	bool handled = false;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	if (!ctx->is_initialized)
+		return 0;
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	if (ctx->evt_vdev_id == vdev_id) {
+		ctx->evt_done |= WMA_INJ_EVT_DELETE_RESP;
+		handled = true;
+	}
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+	if (handled)
+		wake_up_all(&ctx->evt_wq);
+	return handled ? 1 : 0;
+}
+
+int wma_injection_evt_peer_delete_resp(uint8_t vdev_id, const uint8_t *mac)
+{
+	unsigned long flags;
+	bool handled = false;
+	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
+
+	if (!ctx->is_initialized || !mac)
+		return 0;
+	spin_lock_irqsave(&ctx->evt_lock, flags);
+	if (ctx->evt_vdev_id == vdev_id &&
+	    !qdf_mem_cmp(ctx->evt_peer, mac, QDF_MAC_ADDR_SIZE)) {
+		ctx->evt_done |= WMA_INJ_EVT_PEER_DEL;
+		handled = true;
+	}
+	spin_unlock_irqrestore(&ctx->evt_lock, flags);
+	if (handled)
+		wake_up_all(&ctx->evt_wq);
+	return handled ? 1 : 0;
+}
 
 /*
  * Per-session one-shot logging flags and counters for
@@ -382,6 +533,7 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 		wma_err("Injection: no unused vdev slot for TX helper");
 		return QDF_STATUS_E_RESOURCES;
 	}
+	wma_injection_evt_set_vdev(vid);
 
 	/* New vdev being created — reset session state for a clean start */
 	wma_injection_reset_session_state();
@@ -439,12 +591,28 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 	vstart.beacon_interval    = 0; /* silent helper: no beacon TX */
 	vstart.dtim_period        = 2;
 
+	wma_injection_evt_arm(WMA_INJ_EVT_START_RESP, NULL);
 	status = wmi_unified_vdev_start_send(wma->wmi_handle, &vstart);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		wma_err("Injection TX vdev start failed: %d", status);
 		goto err_stop;
 	}
-	msleep(150);
+	{
+		uint32_t ev_status = 0;
+
+		if (wma_injection_evt_wait(WMA_INJ_EVT_START_RESP, 500,
+					   &ev_status)) {
+			if (ev_status) {
+				wma_err("Injection TX vdev start resp error: %u",
+					ev_status);
+				status = QDF_STATUS_E_FAILURE;
+				goto err_stop;
+			}
+		} else {
+			wma_warn("Injection vdev start resp timeout; fallback delay");
+			msleep(150);
+		}
+	}
 
 	/* ---------- 3. PEER CREATE (self-peer → fw vdev+0xc) ---------- */
 	qdf_mem_zero(&pcreate, sizeof(pcreate));
@@ -520,10 +688,15 @@ static QDF_STATUS wma_injection_ensure_target_peer(tp_wma_handle wma,
 		wma_info("Injection target peer table full (%u), evicting %pM",
 			 g_inj_tx_vdev.target_peer_count,
 			 g_inj_tx_vdev.target_peers[0]);
+		wma_injection_evt_arm(WMA_INJ_EVT_PEER_DEL,
+				      g_inj_tx_vdev.target_peers[0]);
 		wmi_unified_peer_delete_send(wma->wmi_handle,
 					     g_inj_tx_vdev.target_peers[0],
 					     g_inj_tx_vdev.vdev_id);
-		msleep(200);
+		if (!wma_injection_evt_wait(WMA_INJ_EVT_PEER_DEL, 500, NULL)) {
+			wma_warn("Injection peer evict delete resp timeout; fallback delay");
+			msleep(200);
+		}
 		for (i = 1; i < g_inj_tx_vdev.target_peer_count; i++)
 			qdf_mem_copy(g_inj_tx_vdev.target_peers[i - 1],
 				     g_inj_tx_vdev.target_peers[i],
@@ -587,30 +760,49 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 	 * sleep so firmware finishes processing before the next command.
 	 */
 
+	wma_injection_evt_set_vdev(g_inj_tx_vdev.vdev_id);
 	/* 1. VDEV_STOP + VDEV_DOWN */
+	wma_injection_evt_arm(WMA_INJ_EVT_STOPPED, NULL);
 	wmi_unified_vdev_stop_send(wma->wmi_handle,
 				   g_inj_tx_vdev.vdev_id);
-	msleep(150);
+	if (!wma_injection_evt_wait(WMA_INJ_EVT_STOPPED, 500, NULL)) {
+		wma_warn("Injection vdev stop resp timeout; fallback delay");
+		msleep(150);
+	}
 	wmi_unified_vdev_down_send(wma->wmi_handle,
 				   g_inj_tx_vdev.vdev_id);
 	msleep(150);
 
 	/* 2. PEER_DELETE (all cached target peers + self peer). */
 	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
+		wma_injection_evt_arm(WMA_INJ_EVT_PEER_DEL,
+				      g_inj_tx_vdev.target_peers[i]);
 		wmi_unified_peer_delete_send(wma->wmi_handle,
 					     g_inj_tx_vdev.target_peers[i],
 					     g_inj_tx_vdev.vdev_id);
-		msleep(200);
+		if (!wma_injection_evt_wait(WMA_INJ_EVT_PEER_DEL, 500, NULL)) {
+			wma_warn("Injection peer delete resp timeout; fallback delay");
+			msleep(200);
+		}
 	}
+	wma_injection_evt_arm(WMA_INJ_EVT_PEER_DEL, g_inj_tx_vdev.mac_addr);
 	wmi_unified_peer_delete_send(wma->wmi_handle,
 				     g_inj_tx_vdev.mac_addr,
 				     g_inj_tx_vdev.vdev_id);
-	msleep(200);
+	if (!wma_injection_evt_wait(WMA_INJ_EVT_PEER_DEL, 500, NULL)) {
+		wma_warn("Injection self peer delete resp timeout; fallback delay");
+		msleep(200);
+	}
 
 	/* 3. VDEV_DELETE */
+	wma_injection_evt_arm(WMA_INJ_EVT_DELETE_RESP, NULL);
 	wmi_unified_vdev_delete_send(wma->wmi_handle,
 				     g_inj_tx_vdev.vdev_id);
-	msleep(150);
+	if (!wma_injection_evt_wait(WMA_INJ_EVT_DELETE_RESP, 500, NULL)) {
+		wma_warn("Injection vdev delete resp timeout; fallback delay");
+		msleep(150);
+	}
+	wma_injection_evt_clear();
 
 	wma_info("Injection TX helper vdev destroyed: vdev_id=%u",
 		 g_inj_tx_vdev.vdev_id);
@@ -1252,6 +1444,12 @@ QDF_STATUS wma_init_injection_queue(tp_wma_handle wma_handle)
 	ctx->channel_hold_vdev_id = 0;
 	ctx->channel_hold_freq = 0;
 	ctx->channel_hold_until = 0;
+	init_waitqueue_head(&ctx->evt_wq);
+	spin_lock_init(&ctx->evt_lock);
+	ctx->evt_vdev_id = WMA_INJ_EVT_VDEV_NONE;
+	ctx->evt_done = 0;
+	ctx->evt_status = 0;
+	qdf_mem_zero(ctx->evt_peer, QDF_MAC_ADDR_SIZE);
 	ctx->is_initialized = true;
 
 	/* Arm the reaper */

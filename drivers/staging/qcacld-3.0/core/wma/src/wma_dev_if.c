@@ -24,6 +24,7 @@
 
 /* Header files */
 
+#include <linux/printk.h>
 #include "wma.h"
 #include "wma_api.h"
 #include "cds_api.h"
@@ -37,6 +38,7 @@
 #include "qdf_nbuf.h"
 #include "qdf_types.h"
 #include "qdf_mem.h"
+#include "wma_frame_inject.h"
 
 #include "wma_types.h"
 #include "lim_api.h"
@@ -115,7 +117,6 @@ QDF_STATUS wma_find_vdev_id_by_addr(tp_wma_handle wma, uint8_t *addr,
 	}
 	return QDF_STATUS_E_FAILURE;
 }
-
 
 /**
  * wma_is_vdev_in_ap_mode() - check that vdev is in ap mode or not
@@ -1105,7 +1106,6 @@ static void wma_dcs_wlan_interference_mitigation_enable(
 					uint32_t vdev_id)
 {
 }
-
 
 static void wma_dcs_clear_vdev_starting(struct mac_context *mac_ctx,
 					uint32_t vdev_id)
@@ -3001,6 +3001,10 @@ int wma_peer_create_confirm_handler(void *handle, uint8_t *evt_param_info,
 	}
 
 	peer_create_rsp = param_buf->fixed_param;
+	{
+		uint8_t _pm[QDF_MAC_ADDR_SIZE];
+		WMI_MAC_ADDR_TO_CHAR_ARRAY(&peer_create_rsp->peer_macaddr, _pm);
+	}
 
 	WMI_MAC_ADDR_TO_CHAR_ARRAY(&peer_create_rsp->peer_macaddr,
 				   peer_mac.bytes);
@@ -3088,6 +3092,10 @@ int wma_peer_delete_handler(void *handle, uint8_t *cmd_param_info,
 	}
 
 	WMI_MAC_ADDR_TO_CHAR_ARRAY(&event->peer_macaddr, macaddr);
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (wma_injection_evt_peer_delete_resp(event->vdev_id, macaddr))
+		return 0;
+#endif
 	wma_debug("Peer Delete Response, vdev %d Peer "QDF_MAC_ADDR_FMT,
 			event->vdev_id, QDF_MAC_ADDR_REF(macaddr));
 	wlan_roam_debug_log(event->vdev_id, DEBUG_PEER_DELETE_RESP,
@@ -3749,7 +3757,6 @@ void wma_add_bss_lfr3(tp_wma_handle wma, struct bss_params *add_bss)
 		  QDF_MAC_ADDR_REF(add_bss->bssId));
 }
 
-
 #if defined(QCA_LL_LEGACY_TX_FLOW_CONTROL) || defined(QCA_LL_TX_FLOW_CONTROL_V2)
 static
 QDF_STATUS wma_set_cdp_vdev_pause_reason(tp_wma_handle wma, uint8_t vdev_id)
@@ -3889,7 +3896,6 @@ QDF_STATUS wma_send_peer_assoc_req(struct bss_params *add_bss)
 		status = QDF_STATUS_E_FAILURE;
 		goto send_resp;
 	}
-
 
 	if (add_bss->staContext.encryptType == eSIR_ED_NONE) {
 		wma_debug("Update peer("QDF_MAC_ADDR_FMT") state into auth",
@@ -4443,7 +4449,6 @@ static void wma_add_sta_req_sta_mode(tp_wma_handle wma, tpAddStaParams params)
 			     supportedRates.supportedMCSSet,
 			     params->supportedRates.supportedMCSSet,
 			     SIR_MAC_MAX_SUPPORTED_MCS_SET);
-
 
 		ret = wma_send_peer_assoc(wma,
 				iface->nwType,
