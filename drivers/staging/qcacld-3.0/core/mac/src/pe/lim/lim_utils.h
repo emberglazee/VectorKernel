@@ -2115,6 +2115,9 @@ QDF_STATUS lim_ap_mlme_vdev_start_req_failed(struct vdev_mlme_obj *vdev_mlme,
 QDF_STATUS lim_mon_mlme_vdev_start_send(struct vdev_mlme_obj *vdev_mlme,
 					uint16_t data_len, void *event);
 
+QDF_STATUS lim_mon_mlme_vdev_down_complete(struct vdev_mlme_obj *vdev_mlme,
+					   uint16_t data_len, void *data);
+
 /**
  * lim_get_capability_info() - Get capability information
  * @mac:        pointer to mac data

@@ -28,6 +28,7 @@
  *
  */
 
+#include <linux/printk.h>
 #include "cds_api.h"
 #include "wni_api.h"
 #include "wni_cfg.h"
@@ -487,7 +488,6 @@ void lim_strip_he_ies_from_add_ies(struct mac_context *mac_ctx,
 	if (status != QDF_STATUS_SUCCESS)
 		pe_debug("Failed to strip HE cap IE status: %d", status);
 
-
 	status = lim_strip_ie(mac_ctx, add_ie->probeRespBCNData_buff,
 			      &add_ie->probeRespBCNDataLen,
 			      DOT11F_EID_HE_OP, ONE_BYTE,
@@ -772,7 +772,6 @@ __lim_handle_sme_start_bss_request(struct mac_context *mac_ctx, uint32_t *msg_bu
 			session->vdev_nss = vdev_type_nss->ndi;
 			session->limSystemRole = eLIM_NDI_ROLE;
 			break;
-
 
 		/*
 		 * There is one more mode called auto mode.
@@ -1581,7 +1580,6 @@ __lim_process_sme_join_req(struct mac_context *mac_ctx, void *msg_buf)
 			lim_copy_join_req_he_cap(session);
 		}
 
-
 		/* Record if management frames need to be protected */
 		session->limRmfEnabled =
 			lim_get_vdev_rmf_capable(mac_ctx, session);
@@ -1675,7 +1673,6 @@ __lim_process_sme_join_req(struct mac_context *mac_ctx, void *msg_buf)
 		qdf_mem_copy((void *)&mlm_join_req->operationalRateSet,
 			(void *)&session->rateSet,
 			sizeof(tSirMacRateSet));
-
 
 		session->supported_nss_1x1 = sme_join_req->supported_nss_1x1;
 		session->vdev_nss = sme_join_req->vdev_nss;
@@ -5563,9 +5560,15 @@ static void lim_mon_change_channel(
 					      session_entry);
 	else if (wlan_vdev_mlme_get_state(session_entry->vdev) ==
 		 WLAN_VDEV_S_UP) {
-		mlme_set_chan_switch_in_progress(session_entry->vdev, true);
+		/*
+		 * Firmware rejects VDEV_RESTART_REQUEST_CMDID for the monitor
+		 * vdev while it is UP (response status 0xffffffff, then hdd waits
+		 * out the full 8 s monitor-up timeout), on 5 GHz and 2.4 GHz alike.
+		 * Tear the vdev down instead and restart from INIT in
+		 * mon_mlme_vdev_notify_down_complete(); the fresh VDEV_START succeeds.
+		 */
 		wlan_vdev_mlme_sm_deliver_evt(session_entry->vdev,
-					      WLAN_VDEV_SM_EV_FW_VDEV_RESTART,
+					      WLAN_VDEV_SM_EV_DOWN,
 					      sizeof(*session_entry),
 					      session_entry);
 	} else {
@@ -6622,7 +6625,6 @@ static void obss_color_collision_process_color_change(struct mac_context *mac_ct
 	uint32_t rand_byte = 0;
 	struct sir_set_he_bss_color he_bss_color;
 	bool is_color_collision = false;
-
 
 	if (session->bss_color_changing == 1) {
 		pe_err("%d: color change in progress", session->smeSessionId);

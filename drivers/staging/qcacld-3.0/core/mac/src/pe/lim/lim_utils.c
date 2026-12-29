@@ -27,6 +27,7 @@
  * --------------------------------------------------------------------
  */
 
+#include <linux/printk.h>
 #include "sch_api.h"
 #include "lim_utils.h"
 #include "lim_types.h"
@@ -555,7 +556,6 @@ void lim_deactivate_timers_for_vdev(struct mac_context *mac_ctx,
 		return;
 	}
 }
-
 
 /**
  * lim_cleanup_mlm() - This function is called to cleanup
@@ -1565,7 +1565,6 @@ lim_decide_sta_protection_on_assoc(struct mac_context *mac,
 			(uint8_t) htInfo.lsigTXOPProtectionFullSupport;
 	}
 }
-
 
 /**
  * lim_decide_sta_11bg_protection() - decides protection related settings on sta
@@ -5976,7 +5975,6 @@ static QDF_STATUS lim_send_vht_caps_ie(struct mac_context *mac_ctx,
 	if (!vht_for_2g_enabled)
 		return status_5g;
 
-
 	/* Get LDPC and over write for 2G */
 	p_vht_cap->ldpcCodingCap = lim_get_rx_ldpc(mac_ctx, CHAN_ENUM_2437);
 	/* Self VHT 80/160/80+80 channel width for 2G is 0 */
@@ -8830,7 +8828,6 @@ QDF_STATUS lim_ap_mlme_vdev_up_send(struct vdev_mlme_obj *vdev_mlme,
 	if (LIM_IS_NDI_ROLE(session))
 		return QDF_STATUS_SUCCESS;
 
-
 	msg.type = SIR_HAL_SEND_AP_VDEV_UP;
 	msg.bodyval = session->smeSessionId;
 
@@ -8927,6 +8924,28 @@ QDF_STATUS lim_mon_mlme_vdev_start_send(struct vdev_mlme_obj *vdev_mlme,
 
 	lim_send_switch_chnl_params(mac_ctx, session);
 
+	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS lim_mon_mlme_vdev_down_complete(struct vdev_mlme_obj *vdev_mlme,
+					   uint16_t data_len, void *data)
+{
+	struct mac_context *mac_ctx = cds_get_context(QDF_MODULE_ID_PE);
+	struct pe_session *session;
+	uint8_t vdev_id;
+
+	if (!mac_ctx || !vdev_mlme || !vdev_mlme->vdev)
+		return QDF_STATUS_E_INVAL;
+	vdev_id = wlan_vdev_get_id(vdev_mlme->vdev);
+	session = pe_find_session_by_vdev_id(mac_ctx, vdev_id);
+	if (!session)
+		return QDF_STATUS_SUCCESS;
+	if (session->bssType == eSIR_MONITOR_MODE &&
+	    session->channelChangeReasonCode == LIM_SWITCH_CHANNEL_MONITOR) {
+		wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+					      WLAN_VDEV_SM_EV_START,
+					      sizeof(*session), session);
+	}
 	return QDF_STATUS_SUCCESS;
 }
 

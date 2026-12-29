@@ -1288,6 +1288,13 @@ static QDF_STATUS mon_mlme_vdev_up_send(struct vdev_mlme_obj *vdev_mlme,
 	return wma_mon_mlme_vdev_up_send(vdev_mlme, data_len, data);
 }
 
+static QDF_STATUS mon_mlme_vdev_notify_down_complete(
+				struct vdev_mlme_obj *vdev_mlme,
+				uint16_t data_len, void *data)
+{
+	return lim_mon_mlme_vdev_down_complete(vdev_mlme, data_len, data);
+}
+
 /**
  * mon_mlme_vdev_disconnect_peers() - callback to disconnect all connected peers
  * @vdev_mlme: vdev mlme object
@@ -1698,6 +1705,7 @@ static struct vdev_mlme_ops mon_mlme_ops = {
 	.mlme_vdev_disconnect_peers = mon_mlme_vdev_disconnect_peers,
 	.mlme_vdev_stop_send = mon_mlme_vdev_stop_send,
 	.mlme_vdev_down_send = mon_mlme_vdev_down_send,
+	.mlme_vdev_notify_down_complete = mon_mlme_vdev_notify_down_complete,
 	.mlme_vdev_ext_start_rsp = vdevmgr_vdev_start_rsp_handle,
 };
 
