@@ -145,7 +145,10 @@ struct wma_injection_queue_ctx {
 	bool channel_hold_valid;
 	uint8_t channel_hold_vdev_id;
 	uint32_t channel_hold_freq;
+	uint32_t channel_hold_desc_id;
 	unsigned long channel_hold_until;
+	spinlock_t hold_lock;
+	wait_queue_head_t inflight_wq;
 	wait_queue_head_t evt_wq;
 	spinlock_t evt_lock;
 	uint8_t evt_vdev_id;
@@ -299,6 +302,21 @@ int wma_injection_evt_peer_delete_resp(uint8_t vdev_id, const uint8_t *mac)
 	if (handled)
 		wake_up_all(&ctx->evt_wq);
 	return handled ? 1 : 0;
+}
+
+static void wma_injection_inflight_dec(struct wma_injection_queue_ctx *ctx)
+{
+	qdf_atomic_dec(&ctx->inflight_count);
+	if (!qdf_atomic_read(&ctx->inflight_count))
+		wake_up_all(&ctx->inflight_wq);
+}
+
+static void wma_injection_wait_inflight(struct wma_injection_queue_ctx *ctx,
+					unsigned long timeout_ms)
+{
+	wait_event_timeout(ctx->inflight_wq,
+			   !qdf_atomic_read(&ctx->inflight_count),
+			   msecs_to_jiffies(timeout_ms));
 }
 
 /*
@@ -500,10 +518,7 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 		if (g_inj_tx_vdev.chanfreq == chanfreq)
 			return QDF_STATUS_SUCCESS;
 		/* Wait for in-flight WMI completions before tearing down. */
-		for (i = 0; i < 50 &&
-			    qdf_atomic_read(&g_wma_injection_ctx.inflight_count);
-		     i++)
-			msleep(10);
+		wma_injection_wait_inflight(&g_wma_injection_ctx, 500);
 		/* Channel changed – tear down and recreate fresh. */
 		wma_injection_destroy_tx_vdev(wma);
 	}
@@ -826,7 +841,6 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 {
 	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
-	int retries;
 
 	if (!wma_handle) {
 		wma_err("Invalid WMA handle for pre-stop cleanup");
@@ -869,9 +883,7 @@ void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 
 	/* Wait for in-flight TX completions under tx_lock so the send path
 	 * cannot race the teardown, then destroy the AP helper vdev. */
-	for (retries = 0; retries < 50 &&
-			    qdf_atomic_read(&ctx->inflight_count); retries++)
-		msleep(10);
+	wma_injection_wait_inflight(ctx, 500);
 	wma_injection_destroy_tx_vdev(wma_handle);
 	qdf_mutex_release(&ctx->tx_lock);
 
@@ -924,6 +936,7 @@ wma_injection_debug_cache_update(uint32_t desc_id,
 		wma_injection_unmap_tx_buf(entry->tx_buf);
 		qdf_nbuf_free(entry->tx_buf);
 		entry->tx_buf = NULL;
+		wma_injection_inflight_dec(&g_wma_injection_ctx);
 	}
 
 	entry->valid = false;
@@ -1370,7 +1383,7 @@ static void wma_injection_reaper_work_cb(void *context)
 		qdf_nbuf_free(e->tx_buf);
 		e->tx_buf = NULL;
 		e->valid = false;
-		qdf_atomic_dec(&g_wma_injection_ctx.inflight_count);
+		wma_injection_inflight_dec(&g_wma_injection_ctx);
 		reaped++;
 	}
 
@@ -1443,7 +1456,10 @@ QDF_STATUS wma_init_injection_queue(tp_wma_handle wma_handle)
 	ctx->channel_hold_valid = false;
 	ctx->channel_hold_vdev_id = 0;
 	ctx->channel_hold_freq = 0;
+	ctx->channel_hold_desc_id = 0;
 	ctx->channel_hold_until = 0;
+	spin_lock_init(&ctx->hold_lock);
+	init_waitqueue_head(&ctx->inflight_wq);
 	init_waitqueue_head(&ctx->evt_wq);
 	spin_lock_init(&ctx->evt_lock);
 	ctx->evt_vdev_id = WMA_INJ_EVT_VDEV_NONE;
@@ -1807,7 +1823,6 @@ QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
 	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
 	tp_wma_handle wma;
 	uint32_t old_freq;
-	int retries;
 
 	if (!ctx->is_initialized)
 		return QDF_STATUS_SUCCESS;
@@ -1833,15 +1848,22 @@ QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
 	 * assert the WLAN root PD.  Reject a different-frequency switch
 	 * briefly with -EBUSY.
 	 */
-	if (ctx->channel_hold_valid &&
-	    ctx->channel_hold_vdev_id == monitor_vdev_id &&
-	    ctx->channel_hold_freq != chanfreq &&
-	    time_before(jiffies, ctx->channel_hold_until)) {
-		qdf_mutex_release(&ctx->tx_lock);
-		wma_info("Channel change rejected: injection channel hold active (vdev %u %u -> %u MHz, %u ms left)",
-			 monitor_vdev_id, ctx->channel_hold_freq, chanfreq,
-			 jiffies_to_msecs(ctx->channel_hold_until - jiffies));
-		return QDF_STATUS_E_BUSY;
+	{
+		unsigned long flags;
+		bool hold_active;
+
+		spin_lock_irqsave(&ctx->hold_lock, flags);
+		hold_active = ctx->channel_hold_valid &&
+			ctx->channel_hold_vdev_id == monitor_vdev_id &&
+			ctx->channel_hold_freq != chanfreq &&
+			time_before(jiffies, ctx->channel_hold_until);
+		spin_unlock_irqrestore(&ctx->hold_lock, flags);
+		if (hold_active) {
+			qdf_mutex_release(&ctx->tx_lock);
+			wma_info("Channel change rejected: injection channel hold active (vdev %u -> %u MHz)",
+				 monitor_vdev_id, chanfreq);
+			return QDF_STATUS_E_BUSY;
+		}
 	}
 
 	if (!g_inj_tx_vdev.created) {
@@ -1862,11 +1884,7 @@ QDF_STATUS wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
 
 	ctx->cc_paused = true;
 
-	for (retries = 0; retries < 50; retries++) {
-		if (!qdf_atomic_read(&ctx->inflight_count))
-			break;
-		msleep(10);
-	}
+	wma_injection_wait_inflight(ctx, 500);
 	if (qdf_atomic_read(&ctx->inflight_count))
 		wma_warn("Channel change: %d injection frame(s) still in flight",
 			 qdf_atomic_read(&ctx->inflight_count));
@@ -2185,11 +2203,17 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 		}
 		qdf_atomic_inc(&g_wma_injection_ctx.inflight_count);
 		if (monitor_vdev && !is_bcast_da && tx_chanfreq) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&g_wma_injection_ctx.hold_lock, flags);
 			g_wma_injection_ctx.channel_hold_valid = true;
 			g_wma_injection_ctx.channel_hold_vdev_id = vdev_id;
 			g_wma_injection_ctx.channel_hold_freq = tx_chanfreq;
+			g_wma_injection_ctx.channel_hold_desc_id =
+				mgmt_params.desc_id;
 			g_wma_injection_ctx.channel_hold_until =
 				jiffies + msecs_to_jiffies(500);
+			spin_unlock_irqrestore(&g_wma_injection_ctx.hold_lock, flags);
 		}
 	} else {
 		wma_warn("WMI management TX command failed: %d (service=%u monitor=%u)",
@@ -2262,7 +2286,6 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 		wma_debug("Injection queue not initialized, ignoring response");
 		return QDF_STATUS_SUCCESS;
 	}
-
 	/* Map firmware status to string for logging */
 	switch (status) {
 	case WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK:
@@ -2317,7 +2340,7 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 			wma_injection_unmap_tx_buf(dbg_entry->tx_buf);
 			qdf_nbuf_free(dbg_entry->tx_buf);
 			dbg_entry->tx_buf = NULL;
-			qdf_atomic_dec(&g_wma_injection_ctx.inflight_count);
+			wma_injection_inflight_dec(&g_wma_injection_ctx);
 		}
 
 		dbg_entry->valid = false;
@@ -2332,6 +2355,27 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 
 	if (status == WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK)
 		ctx->stats.frames_processed++;
+
+	/*
+	 * An ACK completion proves firmware is done with this unicast mgmt-TX.
+	 * Release the 500 ms channel hold early so the next hop is not rejected
+	 * with -EBUSY after a real deauth to the AP/client has already been ACKed.
+	 */
+	{
+		unsigned long flags;
+		bool clear_hold = false;
+
+		spin_lock_irqsave(&ctx->hold_lock, flags);
+		if (ctx->channel_hold_valid &&
+		    ctx->channel_hold_desc_id == desc_id) {
+			ctx->channel_hold_valid = false;
+			clear_hold = true;
+		}
+		spin_unlock_irqrestore(&ctx->hold_lock, flags);
+		if (clear_hold)
+			wma_debug("Injection completion released channel hold (desc_id=%u)",
+				  desc_id);
+	}
 
 	return QDF_STATUS_SUCCESS;
 }
