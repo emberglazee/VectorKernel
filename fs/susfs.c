@@ -50,7 +50,7 @@ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
 #define SUSFS_LOGE(fmt, ...) 
 #endif
 
-static DEFINE_MUTEX(susfs_mutex_lock_sus_type);
+static DEFINE_SPINLOCK(susfs_mutex_lock_sus_type);
 static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 10);
 
 struct st_susfs_sus_type_hlist {
@@ -60,9 +60,10 @@ struct st_susfs_sus_type_hlist {
 int susfs_add_sus_type(const char *secctx, u32 type_value) {
 	struct st_susfs_sus_type_hlist *new_entry, *tmp_entry;
 	struct hlist_node *tmp_hlist_node;
+	unsigned long flags;
 	int err = 0;
 
-	mutex_lock(&susfs_mutex_lock_sus_type);
+	spin_lock_irqsave(&susfs_mutex_lock_sus_type, flags);
 	hash_for_each_possible_safe(SUS_TYPE_HLIST, tmp_entry, tmp_hlist_node, node, type_value) {
 		SUSFS_LOGE("secctx '%s', type_value '%u', was added before already\n",
 			secctx, type_value);
@@ -70,7 +71,7 @@ int susfs_add_sus_type(const char *secctx, u32 type_value) {
 		goto unlock;
 	}
 
-	new_entry = kzalloc(sizeof(struct st_susfs_sus_type_hlist), GFP_KERNEL);
+	new_entry = kzalloc(sizeof(struct st_susfs_sus_type_hlist), GFP_ATOMIC);
 	if (!new_entry) {
 		err = -ENOMEM;
 		goto unlock;
@@ -80,7 +81,7 @@ int susfs_add_sus_type(const char *secctx, u32 type_value) {
 	SUSFS_LOGI_RL("secctx '%s', type '%u', has been added to SUS_TYPE_HLIST\n",
 					secctx, type_value);
 unlock:
-	mutex_unlock(&susfs_mutex_lock_sus_type);
+	spin_unlock_irqrestore(&susfs_mutex_lock_sus_type, flags);
 	return err;
 }
 
@@ -93,7 +94,7 @@ bool susfs_is_sus_type_rcu(u32 type_value) {
 	return false;
 }
 
-static DEFINE_MUTEX(susfs_mutex_lock_sus_avd_allowed_hlist);
+static DEFINE_SPINLOCK(susfs_mutex_lock_sus_avd_allowed_hlist);
 static DEFINE_HASHTABLE(SUS_AVD_ALLOWED_HLIST, 18);
 
 struct susfs_sus_av_rule {
@@ -124,10 +125,11 @@ int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 or
 {
 	struct susfs_sus_av_rule *entry, *tmp_entry;
 	struct hlist_node *tmp_hlist_node;
+	unsigned long flags;
 	int err = 0;
 	u32 key;
 
-	mutex_lock(&susfs_mutex_lock_sus_avd_allowed_hlist);
+	spin_lock_irqsave(&susfs_mutex_lock_sus_avd_allowed_hlist, flags);
 
 	entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
 	if (!entry) {
@@ -157,7 +159,7 @@ int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 or
 	SUSFS_LOGI_RL("av_rule '%u %u %u %u' has been added to SUS_AVD_ALLOWED_HLIST\n",
 				s_type, t_type, c_type, orig_avd_allowed);
 unlock:
-	mutex_unlock(&susfs_mutex_lock_sus_avd_allowed_hlist);
+	spin_unlock_irqrestore(&susfs_mutex_lock_sus_avd_allowed_hlist, flags);
 	return err;
 }
 
