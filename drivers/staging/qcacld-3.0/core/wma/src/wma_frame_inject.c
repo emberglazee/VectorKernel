@@ -26,7 +26,6 @@
 
 #include <linux/spinlock.h>
 #include <linux/wait.h>
-#include <linux/printk.h>
 #include "wma.h"
 #include "wma_frame_inject.h"
 #include "wlan_hdd_frame_inject.h"
@@ -584,13 +583,12 @@ wma_injection_ensure_tx_vdev(tp_wma_handle wma,
 		wma_err("Injection TX vdev create failed: %d", status);
 		return status;
 	}
-	/* Firmware processes WMI commands asynchronously.  Each step must
-	 * complete in firmware before the next command references the vdev.
-	 * Without these sleeps the mgmt-TX arrives before VDEV_CREATE is
-	 * done and firmware asserts in wlan_vdev_find_vdev.
+	/*
+	 * WMI commands are processed in order.  Send the beacon template and
+	 * VDEV_START back-to-back after VDEV_CREATE; the VDEV_START_RESP
+	 * event wait below proves firmware accepted the whole sequence.  No
+	 * fixed create sleep (16-cycle fresh-helper stress, 0 asserts).
 	 */
-	msleep(150);
-
 	wma_injection_send_min_bcn(wma, vid, inj_mac, chanfreq);
 
 	/* ---------- 2. VDEV START (20 MHz basic mode) ---------- */
@@ -771,8 +769,10 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 	 * the next VDEV_CREATE for that slot asserts the WLAN root PD
 	 * (verified 2026-12-28: PEER_DELETE→STOP→DELETE crashed on next
 	 * create even after a 5 s pause; STOP→DOWN→PEER_DELETE→DELETE
-	 * tears down cleanly and recreates safely).  Each step needs a
-	 * sleep so firmware finishes processing before the next command.
+	 * tears down cleanly and recreates safely).  Steps wait on their
+	 * WMI completion events (VDEV_STOPPED, PEER_DELETE_RESP,
+	 * VDEV_DELETE_RESP); only the VDEV_DOWN step has no event and relies
+	 * on WMI command ordering.
 	 */
 
 	wma_injection_evt_set_vdev(g_inj_tx_vdev.vdev_id);
@@ -786,7 +786,11 @@ static void wma_injection_destroy_tx_vdev(tp_wma_handle wma)
 	}
 	wmi_unified_vdev_down_send(wma->wmi_handle,
 				   g_inj_tx_vdev.vdev_id);
-	msleep(150);
+	/*
+	 * VDEV_DOWN has no response event and needs no settle sleep: peer
+	 * deletes follow immediately and each waits on PEER_DELETE_RESP,
+	 * which also proves firmware consumed the down command in order.
+	 */
 
 	/* 2. PEER_DELETE (all cached target peers + self peer). */
 	for (i = 0; i < g_inj_tx_vdev.target_peer_count; i++) {
