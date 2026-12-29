@@ -8620,6 +8620,7 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 		hdd_err_rl("failed to reinit monitor mode vdev up event");
 		return qdf_status_to_os_return(status);
 	}
+	adapter->monitor_mode_vdev_up_failed = false;
 	adapter->monitor_mode_vdev_up_in_progress = true;
 
 	status = sme_roam_channel_change_req(hdd_ctx->mac_handle,
@@ -8655,6 +8656,12 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 				  status);
 
 		adapter->monitor_mode_vdev_up_in_progress = false;
+	}
+	if (!QDF_IS_STATUS_ERROR(status) && adapter->monitor_mode_vdev_up_failed) {
+		hdd_err_rl("monitor mode vdev up failed vdev id: %d",
+			    adapter->vdev_id);
+		adapter->monitor_mode_vdev_up_in_progress = false;
+		return -EIO;
 	}
 
 	return qdf_status_to_os_return(status);
@@ -19335,7 +19342,7 @@ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
 
-void hdd_sme_monitor_mode_callback(uint8_t vdev_id)
+void hdd_sme_monitor_mode_callback(uint8_t vdev_id, bool success)
 {
 	struct hdd_adapter *adapter;
 	struct hdd_context *hdd_ctx;
@@ -19357,8 +19364,11 @@ void hdd_sme_monitor_mode_callback(uint8_t vdev_id)
 		return;
 	}
 
+	adapter->monitor_mode_vdev_up_failed = !success;
 	if (adapter->magic == WLAN_HDD_ADAPTER_MAGIC)
 		qdf_event_set(&adapter->qdf_monitor_mode_vdev_up_event);
+	if (!success)
+		hdd_err_rl("monitor mode vdev up failed vdev %d", vdev_id);
 
 	hdd_debug("monitor mode vdev up completed");
 	adapter->monitor_mode_vdev_up_in_progress = false;

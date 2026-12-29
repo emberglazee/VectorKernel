@@ -9471,3 +9471,14 @@ uint8_t lim_get_vht_ch_width(tDot11fIEVHTCaps *vht_cap,
 	pe_debug("The VHT Operation channel width is %d", ch_width);
 	return ch_width;
 }
+
+QDF_STATUS lim_notify_monitor_mode_vdev_up(uint8_t vdev_id, bool success)
+{
+	struct scheduler_msg message = {0};
+
+	message.type = eWNI_SME_MONITOR_MODE_VDEV_UP;
+	/* bit 8 tells sme_process_monitor_mode_vdev_up_evt() this is a failure */
+	message.bodyval = vdev_id | (success ? 0 : 0x100);
+	return scheduler_post_message(QDF_MODULE_ID_PE, QDF_MODULE_ID_SME,
+				       QDF_MODULE_ID_SME, &message);
+}

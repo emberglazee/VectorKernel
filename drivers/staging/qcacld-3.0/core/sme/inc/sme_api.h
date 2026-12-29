@@ -4421,25 +4421,27 @@ void sme_vdev_del_resp(uint8_t vdev_id);
  * Return: QDF_STATUS
  */
 QDF_STATUS sme_set_monitor_mode_cb(mac_handle_t mac_handle,
-				   void (*monitor_mode_cb)(uint8_t vdev_id));
+				   void (*monitor_mode_cb)(uint8_t vdev_id,
+							   bool success));
 
 /*
  * sme_process_monitor_mode_vdev_up_evt() - Handle vdev up completion
- * @vdev_id: vdev id
+ * @bodyval: low byte vdev id; bit 8 set = failure
  *
  * Return: QDF_STATUS.
  */
-QDF_STATUS sme_process_monitor_mode_vdev_up_evt(uint8_t vdev_id);
+QDF_STATUS sme_process_monitor_mode_vdev_up_evt(uint32_t bodyval);
 #else
 static inline
 QDF_STATUS sme_set_monitor_mode_cb(mac_handle_t mac_handle,
-				   void (*monitor_mode_cb)(uint8_t vdev_id))
+				   void (*monitor_mode_cb)(uint8_t vdev_id,
+							   bool success))
 {
 	return QDF_STATUS_SUCCESS;
 }
 
 static inline QDF_STATUS
-sme_process_monitor_mode_vdev_up_evt(uint8_t vdev_id)
+sme_process_monitor_mode_vdev_up_evt(uint32_t bodyval)
 {
 	return QDF_STATUS_E_FAILURE;
 }

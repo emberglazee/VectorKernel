@@ -2317,4 +2317,13 @@ bool lim_update_channel_width(struct mac_context *mac_ctx,
 uint8_t lim_get_vht_ch_width(tDot11fIEVHTCaps *vht_cap,
 			     tDot11fIEVHTOperation *vht_op,
 			     tDot11fIEHTInfo *ht_info);
+
+/**
+ * lim_notify_monitor_mode_vdev_up() - notify SME/hdd of monitor channel result
+ * @vdev_id: monitor vdev id
+ * @success: true on channel switch success, false for early failure
+ *
+ * Return: scheduler post status.
+ */
+QDF_STATUS lim_notify_monitor_mode_vdev_up(uint8_t vdev_id, bool success);
 #endif /* __LIM_UTILS_H */

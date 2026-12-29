@@ -25139,6 +25139,7 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 		hdd_err_rl("failed to reinit monitor mode vdev up event");
 		return qdf_status_to_os_return(status);
 	}
+	adapter->monitor_mode_vdev_up_failed = false;
 	adapter->monitor_mode_vdev_up_in_progress = true;
 
 	/* Quiesce injection and release the hidden helper vdev pre-switch. */
@@ -25184,6 +25185,14 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 		wma_injection_channel_change_end();
 		adapter->monitor_mode_vdev_up_in_progress = false;
 		return qdf_status_to_os_return(status);
+	}
+
+	if (adapter->monitor_mode_vdev_up_failed) {
+		hdd_err_rl("monitor mode channel change failed vdev id: %d",
+			   adapter->vdev_id);
+		wma_injection_channel_change_end();
+		adapter->monitor_mode_vdev_up_in_progress = false;
+		return -EIO;
 	}
 
 	adapter->mon_chan_freq = chandef->chan->center_freq;
